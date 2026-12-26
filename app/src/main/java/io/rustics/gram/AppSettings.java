@@ -90,6 +90,10 @@ final class AppSettings {
             dialog.dismiss();
             host.showCache();
         });
+        row("Диагностика подключения","Состояние TDLib, прокси и задержка",()->{
+            dialog.dismiss();
+            host.diagnostics.show();
+        });
         if(signedIn)row("Уведомления и звонки","Способ доставки и разрешения Android",()->{
             dialog.dismiss();
             host.toggleAlerts();

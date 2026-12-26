@@ -8,6 +8,12 @@ pub(crate) mod cards;
 mod chat_pins;
 mod chat_search;
 mod comments;
+mod community;
+#[cfg(test)]
+mod community_tests;
+mod diagnostics;
+#[cfg(test)]
+mod diagnostics_tests;
 mod forum;
 mod global_search;
 mod inline;
@@ -85,6 +91,8 @@ pub struct Engine {
     scheduled_view: scheduled_list::ScheduledView,
     reply_hidden: HashMap<i64, i64>,
     comments: Option<comments::Thread>,
+    community: community::Community,
+    community_serial: u64,
     history: History,
     chat_search: chat_search::ChatSearch,
     last_attachment: u64,
@@ -126,6 +134,7 @@ pub struct Engine {
     auto: auto_download::AutoDownload,
     uploads: HashMap<(i64, i64), String>,
     albums: albums::Albums,
+    diagnostics: diagnostics::Diagnostics,
 }
 
 impl Engine {
@@ -226,6 +235,7 @@ impl Engine {
     fn clear_panels(&mut self) {
         self.close_cache();
         self.reset_auto_profile();
+        self.community = Default::default();
         self.clear_message_actions();
         self.global_reset();
         self.clear_chat_search();
@@ -234,6 +244,9 @@ impl Engine {
         self.recipients = Default::default();
     }
     fn authorize(&mut self, a: &V) {
+        if ty(a).strip_prefix("authorizationState") != Some(self.auth.as_str()) {
+            self.diagnostics_invalidate();
+        }
         if self.auth == "Ready" && ty(a) != "authorizationStateReady" {
             self.me = 0;
             self.stop_music();
@@ -324,6 +337,7 @@ impl Engine {
     fn leave(&mut self) {
         self.cancel_emoji_motion(None);
         self.close_cache();
+        self.community = Default::default();
         self.selection = None;
         self.clear_message_actions();
         self.clear_chat_search();
@@ -610,6 +624,7 @@ impl Engine {
         }
         match cmd {
             "autoDownload" => self.set_auto_download(c),
+            "community" if self.foreground && self.auth == "Ready" => self.community_command(c),
             "recipientsSearch" if self.foreground => self.recipients_search(c),
             "recipientsClose" => self.recipients_close(n(&c["session"])),
             "globalSearch" | "globalMore" | "globalOpen" | "globalClose" => self.global_command(c),
@@ -628,8 +643,8 @@ impl Engine {
                     self.events.push(json!({"event":"avatar","id":id,"file":file,"token":c["token"],"path":""}));
                 }
             }
-            "close" => { self.stop_music(); self.clear_transient_views(); self.send(json!({"@type":"close"})); },
-            "logout" => { self.stop_music(); self.clear_transient_views(); self.send(json!({"@type":"logOut"})); },
+            "close" => { self.diagnostics_invalidate(); self.stop_music(); self.clear_transient_views(); self.send(json!({"@type":"close"})); },
+            "logout" => { self.diagnostics_invalidate(); self.stop_music(); self.clear_transient_views(); self.send(json!({"@type":"logOut"})); },
             "idle" if !self.foreground && self.auth=="Ready" => self.idle_requested=true,
             "foreground" => {
                 if c["active"]==true { self.resume_network(); }
@@ -644,6 +659,7 @@ impl Engine {
                 if self.auth=="Ready" { self.online(); self.start_inbox(); }
                 if !self.foreground {
                     self.cancel_emoji_motion(None);
+                    self.diagnostics_invalidate();
                     self.pause_selection();
                     self.clear_panels();
                     self.cancel_media();
@@ -663,17 +679,17 @@ impl Engine {
                 self.send(req);
             }
             "resend" if self.auth=="WaitCode" => self.send(json!({"@type":"resendAuthenticationCode"})),
+            "connectionDiagnostics" => self.diagnostics_start(c),
+            "connectionDiagnosticsClose" => self.diagnostics_close(n(&c["token"])),
             "proxy" => {
-                let host=s(&c["host"]).trim();
-                let port=n(&c["port"]);
-                let secret=s(&c["secret"]).trim();
-                if host.is_empty() || !(1..=65535).contains(&port) || secret.is_empty() {
+                let Some(proxy)=diagnostics::mtproto(c) else {
                     self.error("Укажите адрес, порт и секрет прокси"); return;
-                }
-                self.send(json!({"@type":"addProxy","proxy":{"@type":"proxy","server":host,"port":port,
-                    "type":{"@type":"proxyTypeMtproto","secret":secret}},"enable":true,"comment":"Rusticsgram","@extra":["proxy"]}));
+                };
+                self.diagnostics_invalidate();
+                self.send(json!({"@type":"addProxy","proxy":proxy,
+                    "enable":true,"comment":"Rusticsgram","@extra":["proxy"]}));
             }
-            "noProxy" => self.send(json!({"@type":"disableProxy","@extra":["noProxy"]})),
+            "noProxy" => { self.diagnostics_invalidate(); self.send(json!({"@type":"disableProxy","@extra":["noProxy"]})); },
             // Simple Push has no Telegram JSON payload. Reasserting online=false
             // triggers TDLib's connection liveness check (also done at Ready).
             "wake" => {
