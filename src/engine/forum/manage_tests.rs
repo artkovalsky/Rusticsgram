@@ -402,3 +402,33 @@ fn forum_manage_logout_invalidates_the_old_account_context() {
     );
     assert!(e.requests.is_empty());
 }
+
+#[test]
+fn forum_manage_keeps_later_topics_reachable_without_retaining_the_whole_forum() {
+    let mut e = forum_as(json!({"@type":"chatMemberStatusCreator","is_member":true}));
+    let mut cursor = 0;
+    for page in 0..12 {
+        e.forum_page(page == 0);
+        let request = e.requests.pop().unwrap();
+        assert_eq!(ty(&request), "getForumTopics");
+        assert_eq!(request["offset_forum_topic_id"], cursor);
+        let topics: Vec<_> = (1..=48)
+            .map(|i| json!({"info":{"chat_id":77,"forum_topic_id":cursor+i,"name":"Topic"}}))
+            .collect();
+        cursor += 48;
+        e.update(&json!({"@type":"forumTopics","topics":topics,"next_offset_forum_topic_id":cursor,"@extra":request["@extra"]}));
+        let f = e.forum.as_ref().unwrap();
+        assert!(f.more, "page {page}");
+        assert!(f.topics.len() <= TOPIC_LIMIT);
+        assert!(f.topics.contains_key(&cursor));
+    }
+    e.flush_forum();
+    let snapshot = e.events.last().unwrap();
+    assert!(n(&snapshot["window"]) > 0);
+    assert!(array(&snapshot["items"])
+        .iter()
+        .any(|r| r["id"] == cursor && r["canEdit"] == true));
+    e.requests.clear();
+    manage(&mut e, "edit", json!({"id":cursor,"title":"Новое имя"}));
+    assert_eq!(ty(e.requests.last().unwrap()), "editForumTopic");
+}

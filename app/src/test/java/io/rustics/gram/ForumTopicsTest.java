@@ -192,6 +192,14 @@ public class ForumTopicsTest {
         assertEquals("123",host.command.optString("icon"));
     }
 
+    @Test public void largeForumCanReturnToTheFirstWindow(){
+        host.onEvent(obj("event","forum","chat",77,"generation",4,"online",true,"window",12,
+                "items",new JSONArray().put(obj("id",530,"title","Тема 530","canEdit",true))));
+        assertTrue(page("К началу").isEnabled());
+        show(true,false,new JSONArray().put(obj("id",1,"title","Общая")));
+        assertTrue(page("Обновить").isEnabled());
+    }
+
     @Test public void deletionRequiresConfirmationAndStopsWhenRightsAreRevoked(){
         show(false,false,new JSONArray().put(obj("id",12,"title","Тема","canDelete",true)));
         menuForFirstTopic();

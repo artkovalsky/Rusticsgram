@@ -112,12 +112,17 @@ impl Engine {
         let request = match action {
             "ping" => return self.proxies_send("lookup", json!({"@type":"getProxies"})),
             "enable" if !active => json!({"@type":"enableProxy","proxy_id":id}),
-            "disable" if active => json!({"@type":"disableProxy"}),
+            "disable" if active => {
+                return self.proxies_send("checkActive", json!({"@type":"getProxies"}))
+            }
             "remove" if c["confirmed"] == true => json!({"@type":"removeProxy","proxy_id":id}),
             _ => return,
         };
+        self.change_proxy(request);
+    }
+
+    fn change_proxy(&mut self, request: V) {
         self.diagnostics_invalidate();
-        // disableProxy affects the currently active route, not a row ID.
         // Never allow another action from a snapshot preceding a mutation.
         self.proxies.rows.clear();
         self.proxies_send("change", request);
@@ -134,6 +139,9 @@ impl Engine {
         {
             return;
         }
+        if matches!(step, "list" | "lookup" | "checkActive") && ty(u) != "addedProxies" {
+            self.proxies.rows.clear();
+        }
         if ty(u) == "error" {
             self.proxies_result(diagnostics::error_reason(u), None);
             return;
@@ -143,12 +151,30 @@ impl Engine {
             ("change", "ok") | ("save", "addedProxy") => {
                 self.proxies_send("list", json!({"@type":"getProxies"}));
             }
-            ("list", "addedProxies") | ("lookup", "addedProxies") => {
+            ("list" | "lookup" | "checkActive", "addedProxies") => {
                 let Some(entries) = u["proxies"].as_array() else {
+                    self.proxies.rows.clear();
                     self.proxies_result("unavailable", None);
                     return;
                 };
                 let rows: Vec<_> = entries.iter().filter_map(proxy_row).collect();
+                if rows.len() != entries.len()
+                    || rows.iter().filter(|r| r["active"] == true).count() > 1
+                {
+                    self.proxies.rows.clear();
+                    self.proxies_result("unavailable", None);
+                    return;
+                }
+                if step == "checkActive" {
+                    // disableProxy has no ID argument. Check the actual route
+                    // again, even if the cached list said this row was active.
+                    let before = self.proxies.rows.iter().find(|r| r["id"] == id);
+                    let active = rows.iter().find(|r| r["active"] == true);
+                    if before.is_some() && before == active {
+                        self.change_proxy(json!({"@type":"disableProxy"}));
+                        return;
+                    }
+                }
                 if step == "lookup" {
                     let before = self.proxies.rows.iter().find(|row| row["id"] == id);
                     let selected = entries.iter().find(|entry| n(&entry["id"]) == id);
@@ -162,16 +188,8 @@ impl Engine {
                         }
                     }
                 }
-                let complete = rows.len() == entries.len();
                 self.proxies.rows = rows;
-                self.proxies_result(
-                    if step == "list" && complete {
-                        ""
-                    } else {
-                        "unavailable"
-                    },
-                    None,
-                );
+                self.proxies_result(if step == "list" { "" } else { "unavailable" }, None);
             }
             ("ping", "seconds") => {
                 let ms = u["seconds"]

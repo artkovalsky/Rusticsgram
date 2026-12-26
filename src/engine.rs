@@ -708,11 +708,12 @@ impl Engine {
                 let Some(proxy)=diagnostics::mtproto(c) else {
                     self.error("Укажите адрес, порт и секрет прокси"); return;
                 };
+                self.close_proxies();
                 self.diagnostics_invalidate();
                 self.send(json!({"@type":"addProxy","proxy":proxy,
                     "enable":true,"comment":"Rusticsgram","@extra":["proxy"]}));
             }
-            "noProxy" => { self.diagnostics_invalidate(); self.send(json!({"@type":"disableProxy","@extra":["noProxy"]})); },
+            "noProxy" => { self.close_proxies(); self.diagnostics_invalidate(); self.send(json!({"@type":"disableProxy","@extra":["noProxy"]})); },
             // Simple Push has no Telegram JSON payload. Reasserting online=false
             // triggers TDLib's connection liveness check (also done at Ready).
             "wake" => {

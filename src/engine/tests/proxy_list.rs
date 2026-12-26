@@ -85,6 +85,11 @@ fn saved_proxies_failed_refresh_cannot_disable_the_new_route_using_the_previous_
             .find(|r| r["event"] == "savedProxies")
             .unwrap();
         e.command(&action(&current, "disable", 4));
+        reply(
+            &mut e,
+            "getProxies",
+            json!({"@type":"addedProxies","proxies":[entry(3,false),entry(4,true)]}),
+        );
         assert_eq!(ty(e.requests.last().unwrap()), "disableProxy");
     }
 }
@@ -111,6 +116,11 @@ fn saved_proxies_validate_actions_and_confirm_removal_before_changing_a_route() 
     e.command(&action(&list, "enable", 4));
     assert!(e.requests.is_empty());
     e.command(&action(&current, "disable", 4));
+    reply(
+        &mut e,
+        "getProxies",
+        json!({"@type":"addedProxies","proxies":[entry(3,false),entry(4,true)]}),
+    );
     reply(&mut e, "disableProxy", json!({"@type":"ok"}));
     reply(
         &mut e,
@@ -175,4 +185,62 @@ fn saved_proxy_ping_ignores_changed_rows_and_a_late_answer_after_sign_in() {
     e.flush();
     reply(&mut e, "getProxies", results());
     assert!(e.flush().is_empty() && e.requests.is_empty());
+}
+
+#[test]
+fn saved_proxies_failed_ping_lookup_invalidates_the_actionable_list() {
+    for failed in [
+        json!({"@type":"error","code":503}),
+        json!({"@type":"addedProxies"}),
+        json!({"@type":"ok"}),
+    ] {
+        let mut e = active();
+        let list = menu(&mut e);
+        e.command(&action(&list, "ping", 3));
+        reply(&mut e, "getProxies", failed);
+        let result = e.flush().pop().unwrap();
+        assert_eq!(result["items"], json!([]));
+        e.command(&action(&result, "disable", 3));
+        assert!(e.requests.is_empty());
+    }
+}
+
+#[test]
+fn saved_proxies_never_disable_a_different_route_after_a_delayed_change() {
+    for update in [
+        json!({"@type":"addedProxies","proxies":[entry(3,false),entry(4,true)]}),
+        json!({"@type":"error","code":500}),
+        json!({"@type":"addedProxies","proxies":[entry(3,true),entry(4,true)]}),
+    ] {
+        let mut e = active();
+        let list = menu(&mut e);
+        e.command(&action(&list, "disable", 3));
+        reply(&mut e, "getProxies", update);
+        assert!(e.requests.is_empty());
+        assert_eq!(e.flush().pop().unwrap()["reason"], "unavailable");
+    }
+}
+
+#[test]
+fn saved_proxies_pending_lookup_is_revoked_when_the_manual_route_changes() {
+    for command in [
+        json!({"cmd":"proxy","host":"test.invalid","secret":"xyz","port":"443"}),
+        json!({"cmd":"noProxy"}),
+    ] {
+        let mut e = active();
+        let list = menu(&mut e);
+        e.command(&action(&list, "ping", 3));
+        let check = e.requests.pop().unwrap();
+        e.command(&command);
+        assert!(matches!(
+            ty(&e.requests.pop().unwrap()),
+            "addProxy" | "disableProxy"
+        ));
+        let mut old = results();
+        old["@extra"] = check["@extra"].clone();
+        e.update(&old);
+        assert!(e.requests.is_empty());
+        e.command(&action(&list, "disable", 3));
+        assert!(e.requests.is_empty());
+    }
 }

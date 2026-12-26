@@ -22,12 +22,12 @@ final class ForumTopics {
     final long chat;
     private final MainActivity host;
     private final Ui ui;
-    private final TextView title, status, next, create, restoreGeneral;
+    private final TextView title, status, next, create, restoreGeneral, refresh;
     private final ListView list;
     private final BaseAdapter adapter;
     private JSONArray items = new JSONArray();
     private JSONArray icons = new JSONArray();
-    private long generation;
+    private long generation, window;
     private boolean retry;
     private boolean online, canCreate, busy, generalHidden;
     private AlertDialog dialog;
@@ -54,7 +54,7 @@ final class ForumTopics {
             title.setEllipsize(TextUtils.TruncateAt.END);
         }else ui.line(title);
         ui.flex(header,title);
-        TextView refresh=ui.button("Обновить",false,()->request(true));
+        refresh=ui.button("Обновить",false,()->request(true));
         if(!compact)header.addView(refresh);
         page.addView(header);
         if(compact){
@@ -357,11 +357,16 @@ final class ForumTopics {
         restoreGeneral.setEnabled(!busy);
         retry=event.optBoolean("failed");
         boolean loading=event.optBoolean("loading");
+        long previous=window;
+        window=event.optLong("window");
+        refresh.setText(window==0?"Обновить":"К началу");
+        refresh.setEnabled(!loading);
         status.setVisibility(items.length()==0||retry?View.VISIBLE:View.GONE);
         status.setText(retry?"Не удалось загрузить темы":loading?"Загружаем темы…":"Тем пока нет");
         next.setText(retry?"Повторить":"Ещё темы");
         next.setVisibility(retry||event.optBoolean("more")?View.VISIBLE:View.GONE);
         next.setEnabled(!loading);
         adapter.notifyDataSetChanged();
+        if(window!=previous)list.setSelection(0);
     }
 }

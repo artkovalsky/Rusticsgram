@@ -8,6 +8,7 @@ pub(super) struct Forum {
     topics: BTreeMap<i64, V>,
     selected: i64,
     cursor: (i64, i64, i64),
+    window: u64,
     loading: bool,
     more: bool,
     dirty: bool,
@@ -538,11 +539,16 @@ impl Engine {
         }
         let refresh = extra[3] == true;
         let requested_cursor = if refresh { (0, 0, 0) } else { forum.cursor };
-        if refresh {
+        let page = array(&value["topics"]);
+        if refresh || forum.topics.len() + page.len() > TOPIC_LIMIT {
+            // Move to the next window only after a successful response.
+            // Retain every entry of the page that crosses the memory limit.
             forum.topics.clear();
-            forum.general_check = true;
+            forum.count_requests.clear();
+            forum.window = if refresh { 0 } else { forum.request };
+            forum.general_check = refresh;
         }
-        for item in array(&value["topics"]) {
+        for item in page {
             let info = &item["info"];
             let id = n(&info["forum_topic_id"]);
             if id == 1 {
@@ -568,9 +574,7 @@ impl Engine {
             n(&value["next_offset_message_id"]),
             n(&value["next_offset_forum_topic_id"]),
         );
-        forum.more = forum.topics.len() < TOPIC_LIMIT
-            && forum.cursor.2 > 0
-            && forum.cursor != requested_cursor;
+        forum.more = forum.cursor.2 > 0 && forum.cursor != requested_cursor;
         for update in updates {
             if ty(&update) == "message" {
                 self.forum_message(&update);
@@ -828,7 +832,7 @@ impl Engine {
         self.events.push(json!({"event":"forum","chat":self.chat,"title":self.chats[&self.chat]["title"],
             "generation":self.generation,"items":topics,"loading":forum.loading,"more":forum.more,"failed":forum.error,
             "canCreate":self.forum_online && forum.can_create(),"online":self.forum_online,
-            "busy":forum.manage_pending.is_some(),"icons":forum.icons,
+            "busy":forum.manage_pending.is_some(),"icons":forum.icons,"window":forum.window,
             "generalHidden":self.forum_online && forum.can_manage && forum.general_hidden}));
     }
 }
