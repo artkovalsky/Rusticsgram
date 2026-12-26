@@ -218,6 +218,28 @@ fn sticker_catalog_only_downloads_a_bounded_preview_for_a_known_sticker() {
 }
 
 #[test]
+fn sticker_catalog_jump_delivers_an_error_only_to_its_own_latest_page() {
+    for leave in [false, true] {
+        let mut engine = room();
+        engine.history.detached = true;
+        engine.command(
+            &json!({"cmd":"sticker","chat":42,"topic":0,"latest":true,"generation":3,
+            "file":51,"width":512,"height":512,"emoji":"🐈"}),
+        );
+        let request = engine.requests.pop().unwrap();
+        assert_eq!(ty(&request), "sendMessage");
+        assert!(!engine.history.detached);
+        assert!(engine.generation > 3);
+        if leave {
+            engine.open(42);
+        }
+        engine.events.clear();
+        engine.update(&json!({"@type":"error","code":400,"message":"CHAT_WRITE_FORBIDDEN","@extra":request["@extra"]}));
+        assert_eq!(engine.events.iter().any(|e| e["event"] == "error"), !leave);
+    }
+}
+
+#[test]
 fn sticker_catalog_selection_rechecks_generation_and_chat_permissions() {
     let send = |generation: u64| {
         json!({"cmd":"sticker","chat":42,"topic":0,

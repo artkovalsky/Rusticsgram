@@ -304,6 +304,16 @@ impl Engine {
             return;
         }
         let key = n(&extra[1]);
+        if tag == "sent"
+            && !extra[2].is_null()
+            && (!self.foreground
+                || self.auth != "Ready"
+                || key != self.chat
+                || extra[2] != self.generation
+                || n(&extra[3]) != self.topic_id())
+        {
+            return;
+        }
         if matches!(ty(u), "file" | "error") {
             if let Some(index) = self
                 .file_consumers

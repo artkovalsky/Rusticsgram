@@ -624,6 +624,18 @@ impl Engine {
             self.reject_send(c);
             return;
         }
+        if c["cmd"] == "sticker" && c.get("generation").is_some() && c.get("sendAt").is_none() {
+            // Validate the selection in its original page, then address the
+            // reply to the page that will actually receive the send result.
+            if c["latest"] == true && self.history.detached {
+                if self.topic_id() != 0 {
+                    self.open_topic(self.topic_id());
+                } else {
+                    self.open(id);
+                }
+            }
+            req["@extra"] = json!(["sent", id, self.generation, self.topic_id()]);
+        }
         if n(&c["reply"]) != 0 {
             req["reply_to"] = json!({"@type":"inputMessageReplyToMessage","message_id":c["reply"]});
         }

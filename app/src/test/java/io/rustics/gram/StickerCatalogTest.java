@@ -134,7 +134,8 @@ public class StickerCatalogTest {
     @Test public void stickerUsesTheOpenHistoryGenerationBeforeJumpingToLatest(){
         ReflectionHelpers.setField(room,"detached",true);
         room.selectCatalogItem(obj("file",51,"width",512,"height",512,"emoji","🐈"),false);
-        assertEquals(java.util.Arrays.asList("sticker","latest"),host.sequence);
+        assertEquals(java.util.Collections.singletonList("sticker"),host.sequence);
+        assertTrue(host.sticker.optBoolean("latest"));
         assertEquals(3L,host.sticker.optLong("generation"));
     }
 

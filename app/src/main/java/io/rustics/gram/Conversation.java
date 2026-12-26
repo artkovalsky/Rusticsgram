@@ -560,9 +560,7 @@ final class Conversation {
         }else if(item.optInt("file")>0){
             host.cmd("sticker","chat",id,"file",item.optInt("file"),"width",item.optInt("width"),
                 "height",item.optInt("height"),"emoji",item.optString("emoji"),"reply",replyId,
-                "generation",generation,"topic",topic);
-            // Opening the latest page advances the generation used by this send.
-            if(detached)host.cmd("latest");
+                "generation",generation,"topic",topic,"latest",detached);
             clearReply();
         }
     }
