@@ -17,9 +17,18 @@ public final class BenchmarkActivity extends MainActivity {
     private Window.OnFrameMetricsAvailableListener metrics;
     private boolean began;
     @Override void connect() { /* No production transport in the benchmark process. */ }
+    @Override boolean connectionScope(int slot,int epoch){
+        // The community fixture has no running TDLib connection.
+        if(getIntent().getBooleanExtra("communityProbe",false))
+            return !isFinishing() && client!=null && client.slot()==slot && client.epoch()==epoch;
+        return super.connectionScope(slot,epoch);
+    }
     @Override void cmd(String command,Object... fields){
         // Never post UI commands to a live account from a synthetic history.
+        CommunityProbe.observe(command,fields);
         if(getIntent().getBooleanExtra("actionsProbe",false))Log.i(TAG,"actionsProbe request="+command);
+        if(getIntent().getBooleanExtra("layoutProbe",false) || getIntent().getBooleanExtra("cacheProbe",false))
+            LayoutProbe.command(this,command,obj(fields));
     }
 
     @Override public void startActivityForResult(android.content.Intent intent,int request){
@@ -37,6 +46,22 @@ public final class BenchmarkActivity extends MainActivity {
         super.onStart();
         if(began || Build.VERSION.SDK_INT<24)return;
         began=true;
+        if(getIntent().getBooleanExtra("layoutProbe",false)){
+            LayoutProbe.run(this);
+            return;
+        }
+        if(getIntent().getBooleanExtra("cacheProbe",false)){
+            LayoutProbe.cache(this);
+            return;
+        }
+        if(getIntent().getBooleanExtra("reactionProbe",false)){
+            ReactionProbe.run(this);
+            return;
+        }
+        if(getIntent().getBooleanExtra("communityProbe",false)){
+            CommunityProbe.run(this);
+            return;
+        }
         if(getIntent().getBooleanExtra("actionsProbe",false)){
             ActionsProbe.run(this);
             return;
