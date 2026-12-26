@@ -59,6 +59,9 @@ final class Native {
 
     int slot() { return slot; }
     int epoch() { return epoch; }
+    boolean currentConnection(int requestedSlot,int requestedEpoch) {
+        return started && !switching && slot==requestedSlot && epoch==requestedEpoch;
+    }
     void playerChanged(){if(listener!=null)listener.onEvent(obj("event","player"));}
     boolean audioBusy(){
         Calls calls=backgroundCall.get();
@@ -256,6 +259,7 @@ final class Native {
                 idleLater(15000);
             }
             if("WaitPhoneNumber".equals(e.optString("stage")) || "LoggingOut".equals(e.optString("stage"))){
+                AutoDownload.clear(app,slot);
                 Delivery.stop(app);
                 Calls.clearIncoming(app);
             }

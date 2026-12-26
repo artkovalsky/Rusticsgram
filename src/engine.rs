@@ -2,10 +2,18 @@ use crate::model::*;
 use serde_json::{json, Value as V};
 use std::collections::HashMap;
 pub(crate) mod albums;
+mod auto_download;
+mod cache;
 pub(crate) mod cards;
 mod chat_pins;
 mod chat_search;
 mod comments;
+mod community;
+#[cfg(test)]
+mod community_tests;
+mod diagnostics;
+#[cfg(test)]
+mod diagnostics_tests;
 mod forum;
 mod global_search;
 mod inline;
@@ -23,7 +31,30 @@ mod shared_media;
 mod sponsored;
 #[cfg(test)]
 mod tests;
+mod unread;
 mod updates;
+
+const EMOJI_LIMIT: i64 = 128 * 1024;
+const STICKER_LIMIT: i64 = 256 * 1024;
+const VIEWER_PRIORITY: i64 = 24;
+
+// Changing offset/limit ends an earlier synchronous downloadFile for the same
+// file. Small sticker originals can also be requested as reaction emoji.
+fn sticker_download_limit(info: &V, file: i64, default: i64) -> i64 {
+    if info["file"] != file || !matches!(s(&info["kind"]), "tgs" | "webm" | "webp") {
+        return default;
+    }
+    // Unknown sizes must use the same initial window as a bounded preview.
+    // Only an explicit viewer can continue if this estimate was too small.
+    let size = n(&info["size"]);
+    if size <= EMOJI_LIMIT {
+        EMOJI_LIMIT
+    } else if size <= STICKER_LIMIT {
+        STICKER_LIMIT
+    } else {
+        default
+    }
+}
 
 #[derive(Default)]
 pub struct Engine {
@@ -60,10 +91,16 @@ pub struct Engine {
     scheduled_view: scheduled_list::ScheduledView,
     reply_hidden: HashMap<i64, i64>,
     comments: Option<comments::Thread>,
+    community: community::Community,
+    community_serial: u64,
     history: History,
     chat_search: chat_search::ChatSearch,
     last_attachment: u64,
     attachment_sends: std::collections::HashSet<u64>,
+    emoji_motion: Vec<i64>,
+    // TDLib cancels downloads by file, even if several previews requested it.
+    // Explicit viewer downloads are already tracked separately by self.download.
+    file_consumers: Vec<(i64, V)>,
     polls: polls::Polls,
     pin_serial: u64,
     pending_pins: HashMap<(i64, bool), u64>,
@@ -90,10 +127,14 @@ pub struct Engine {
     results: Vec<i64>,
     generation: u64,
     download: i64,
+    download_limit: i64,
     media_token: u64,
     music: music::Music,
+    cache: cache::Cache,
+    auto: auto_download::AutoDownload,
     uploads: HashMap<(i64, i64), String>,
     albums: albums::Albums,
+    diagnostics: diagnostics::Diagnostics,
 }
 
 impl Engine {
@@ -122,8 +163,46 @@ impl Engine {
         engine
     }
 
-    fn send(&mut self, req: V) {
+    fn send(&mut self, mut req: V) {
+        if ty(&req) == "downloadFile" && req["@extra"][0] != "autoFile" {
+            self.auto.take_over(n(&req["file_id"]));
+        }
+        if ty(&req) == "downloadFile"
+            && req["synchronous"] == true
+            && req["@extra"][0] != "download"
+        {
+            let file = n(&req["file_id"]);
+            if self.download == file {
+                // A background preview must not lower an open viewer's priority.
+                req["priority"] = json!(VIEWER_PRIORITY);
+            }
+            self.file_consumers.push((file, req["@extra"].clone()));
+        }
         self.requests.push(req);
+    }
+
+    fn cancel_unused_download(&mut self, file: i64) {
+        if self.download != file && !self.file_consumers.iter().any(|(id, _)| *id == file) {
+            self.send(json!({"@type":"cancelDownloadFile","file_id":file,
+                "only_if_pending":false,"@extra":["quiet"]}));
+        }
+    }
+
+    fn cancel_emoji_motion(&mut self, token: Option<i64>) {
+        self.emoji_motion
+            .retain(|&t| token.is_some_and(|id| t != id));
+        while let Some(index) = self.file_consumers.iter().position(|(_, extra)| {
+            extra[0] == "emojiThumbFile"
+                && extra[7] == true
+                && token.is_none_or(|id| n(&extra[1]) == id)
+        }) {
+            let (file, extra) = self.file_consumers.swap_remove(index);
+            self.cancel_unused_download(file);
+            self.events.push(
+                json!({"event":"emojiThumb","token":extra[1],"emoji":extra[2],
+                "path":"","cancelled":true}),
+            );
+        }
     }
     fn folder_editor(&mut self, id: i64, folder: V) {
         self.events
@@ -148,11 +227,15 @@ impl Engine {
         self.clear_panels();
     }
     fn clear_message_actions(&mut self) {
+        self.clear_auto_visible();
         self.attachment_sends.clear();
         self.polls.clear();
         self.pending_pins.clear();
     }
     fn clear_panels(&mut self) {
+        self.close_cache();
+        self.reset_auto_profile();
+        self.community = Default::default();
         self.clear_message_actions();
         self.global_reset();
         self.clear_chat_search();
@@ -161,7 +244,11 @@ impl Engine {
         self.recipients = Default::default();
     }
     fn authorize(&mut self, a: &V) {
+        if ty(a).strip_prefix("authorizationState") != Some(self.auth.as_str()) {
+            self.diagnostics_invalidate();
+        }
         if self.auth == "Ready" && ty(a) != "authorizationStateReady" {
+            self.me = 0;
             self.stop_music();
             self.clear_transient_views();
         }
@@ -221,11 +308,24 @@ impl Engine {
         if self.history.loading {
             return;
         }
+        if from == 0 && self.history.rows.is_empty() {
+            self.history.detached = false;
+            self.history.newer = false;
+        }
         self.history.loading = true;
         self.history.page += 1;
         self.history.deleted.clear();
+        self.request_history(
+            from,
+            0,
+            40,
+            json!(["history", self.generation, self.history.page, from]),
+        );
+    }
+
+    fn request_history(&mut self, from: i64, offset: i32, limit: i32, extra: V) {
         let mut req = json!({"@type":"getChatHistory","chat_id":self.chat,"from_message_id":from,
-            "offset":0,"limit":40,"@extra":["history",self.generation,self.history.page,from]});
+            "offset":offset,"limit":limit,"@extra":extra});
         if self.topic_id() != 0 {
             req["@type"] = json!("getForumTopicHistory");
             req["forum_topic_id"] = json!(self.topic_id());
@@ -235,6 +335,9 @@ impl Engine {
         self.send(req);
     }
     fn leave(&mut self) {
+        self.cancel_emoji_motion(None);
+        self.close_cache();
+        self.community = Default::default();
         self.selection = None;
         self.clear_message_actions();
         self.clear_chat_search();
@@ -260,6 +363,10 @@ impl Engine {
         self.dirty_list = true;
     }
     fn open(&mut self, id: i64) {
+        self.open_with_unread(id, false);
+    }
+
+    fn open_with_unread(&mut self, id: i64, open_unread: bool) {
         if !self.chats.contains_key(&id) {
             self.error("Обновите список чатов");
             return;
@@ -275,15 +382,18 @@ impl Engine {
         let supergroup = n(&self.chats[&id]["supergroup"]);
         if supergroup != 0 && self.chats[&id]["channel"] != true {
             self.checking_forum = true;
-            self.send(json!({"@type":"getSupergroup","supergroup_id":supergroup,"@extra":["forumCheck",self.generation]}));
+            self.send(json!({"@type":"getSupergroup","supergroup_id":supergroup,"@extra":["forumCheck",self.generation,open_unread]}));
         } else {
-            self.open_history();
+            self.open_history(open_unread);
         }
     }
 
-    fn open_history(&mut self) {
+    fn open_history(&mut self, open_unread: bool) {
         let id = self.chat;
-        self.history_page(0);
+        self.history.read = n(&self.chats[&id]["readInbox"]);
+        if !open_unread || !self.seek_unread() {
+            self.history_page(0);
+        }
         if self.chats[&id]["channel"] == true {
             self.send(json!({"@type":"getChatSponsoredMessages","chat_id":id,"@extra":["ads",self.generation]}));
         }
@@ -292,10 +402,21 @@ impl Engine {
 
     fn cancel_media(&mut self) {
         self.media_token += 1;
-        if self.download != 0 {
-            self.send(json!({"@type":"cancelDownloadFile","file_id":self.download,"only_if_pending":false,"@extra":["quiet"]}));
-            self.download = 0;
+        let file = std::mem::take(&mut self.download);
+        if file != 0 {
+            self.cancel_unused_download(file);
         }
+    }
+
+    fn preview_fits_viewer(&self, file: i64, limit: i64) -> bool {
+        self.download != file || self.download_limit == limit
+    }
+
+    fn request_media_file(&mut self, info: &V, limit: i64, max: i64) {
+        self.download = n(&info["file"]);
+        self.download_limit = limit;
+        self.send(json!({"@type":"downloadFile","file_id":self.download,"priority":VIEWER_PRIORITY,
+            "offset":0,"limit":limit,"synchronous":true,"@extra":["download",self.media_token,info,max]}));
     }
 
     fn download(&mut self, mut info: V, source: V) {
@@ -317,10 +438,9 @@ impl Engine {
             self.error("Размер файла превышает лимит экономного режима");
             return;
         }
-        self.download = file;
+        let limit = sticker_download_limit(&info, file, max);
         info["source"] = source;
-        self.send(json!({"@type":"downloadFile","file_id":file,"priority":24,
-            "offset":0,"limit":max,"synchronous":true,"@extra":["download",self.media_token,info]}));
+        self.request_media_file(&info, limit, max);
         self.events.push(json!({"event":"loading"}));
     }
 
@@ -492,6 +612,10 @@ impl Engine {
         let id = n(&c["id"]);
         let value = s(&c["value"]);
         let cmd = s(&c["cmd"]);
+        if cmd.starts_with("cache") {
+            self.cache_command(c);
+            return;
+        }
         if cmd.starts_with("comment") {
             if self.auth == "Ready" && self.foreground {
                 self.comment_command(c);
@@ -499,6 +623,8 @@ impl Engine {
             return;
         }
         match cmd {
+            "autoDownload" => self.set_auto_download(c),
+            "community" if self.foreground && self.auth == "Ready" => self.community_command(c),
             "recipientsSearch" if self.foreground => self.recipients_search(c),
             "recipientsClose" => self.recipients_close(n(&c["session"])),
             "globalSearch" | "globalMore" | "globalOpen" | "globalClose" => self.global_command(c),
@@ -517,8 +643,8 @@ impl Engine {
                     self.events.push(json!({"event":"avatar","id":id,"file":file,"token":c["token"],"path":""}));
                 }
             }
-            "close" => { self.stop_music(); self.clear_transient_views(); self.send(json!({"@type":"close"})); },
-            "logout" => { self.stop_music(); self.clear_transient_views(); self.send(json!({"@type":"logOut"})); },
+            "close" => { self.diagnostics_invalidate(); self.stop_music(); self.clear_transient_views(); self.send(json!({"@type":"close"})); },
+            "logout" => { self.diagnostics_invalidate(); self.stop_music(); self.clear_transient_views(); self.send(json!({"@type":"logOut"})); },
             "idle" if !self.foreground && self.auth=="Ready" => self.idle_requested=true,
             "foreground" => {
                 if c["active"]==true { self.resume_network(); }
@@ -526,8 +652,14 @@ impl Engine {
                     self.send(json!({"@type":if c["active"]==true {"openChat"}else{"closeChat"},"chat_id":self.chat,"@extra":["quiet"]}));
                 }
                 self.foreground = c["active"]==true;
+                if self.foreground {
+                    self.resume_unread();
+                    self.refresh_missing_topic_counts();
+                } else { self.pause_unread(); }
                 if self.auth=="Ready" { self.online(); self.start_inbox(); }
                 if !self.foreground {
+                    self.cancel_emoji_motion(None);
+                    self.diagnostics_invalidate();
                     self.pause_selection();
                     self.clear_panels();
                     self.cancel_media();
@@ -547,17 +679,17 @@ impl Engine {
                 self.send(req);
             }
             "resend" if self.auth=="WaitCode" => self.send(json!({"@type":"resendAuthenticationCode"})),
+            "connectionDiagnostics" => self.diagnostics_start(c),
+            "connectionDiagnosticsClose" => self.diagnostics_close(n(&c["token"])),
             "proxy" => {
-                let host=s(&c["host"]).trim();
-                let port=n(&c["port"]);
-                let secret=s(&c["secret"]).trim();
-                if host.is_empty() || !(1..=65535).contains(&port) || secret.is_empty() {
+                let Some(proxy)=diagnostics::mtproto(c) else {
                     self.error("Укажите адрес, порт и секрет прокси"); return;
-                }
-                self.send(json!({"@type":"addProxy","proxy":{"@type":"proxy","server":host,"port":port,
-                    "type":{"@type":"proxyTypeMtproto","secret":secret}},"enable":true,"comment":"Rusticsgram","@extra":["proxy"]}));
+                };
+                self.diagnostics_invalidate();
+                self.send(json!({"@type":"addProxy","proxy":proxy,
+                    "enable":true,"comment":"Rusticsgram","@extra":["proxy"]}));
             }
-            "noProxy" => self.send(json!({"@type":"disableProxy","@extra":["noProxy"]})),
+            "noProxy" => { self.diagnostics_invalidate(); self.send(json!({"@type":"disableProxy","@extra":["noProxy"]})); },
             // Simple Push has no Telegram JSON payload. Reasserting online=false
             // triggers TDLib's connection liveness check (also done at Ready).
             "wake" => {
@@ -663,19 +795,28 @@ impl Engine {
                     }
                 }
             }
-            "open" => self.open(id),
+            "open" => self.open_with_unread(id,c["openUnread"]==true),
             "inlineButton" => self.click_inline(c),
             "back" => { if !self.back_from_topic() { self.leave(); } }
             "forumPage" if self.chat==n(&c["chat"]) && self.generation==c["generation"].as_u64().unwrap_or_default() =>
                 self.forum_page(c["refresh"]==true),
             "forumOpen" if self.foreground && self.chat==n(&c["chat"]) && self.topic_id()==0
-                && self.generation==c["generation"].as_u64().unwrap_or_default() => self.open_topic(id),
+                && self.generation==c["generation"].as_u64().unwrap_or_default() => self.open_topic_with_unread(id,c["openUnread"]==true),
             "latest" if self.topic_id()!=0 => self.open_topic(self.topic_id()),
             "latest" if self.chat!=0 && self.forum.is_none() => self.open(self.chat),
             "older" if self.history.older && !self.history.loading => {
                 if let Some((&first,_))=self.history.rows.first_key_value() {self.history_page(first);}
             }
-            "seen" if self.foreground && self.chat!=0 && n(&c["chat"])==self.chat => {
+            "unread" if self.unread_scope(c) && !self.history.seeking_unread => {
+                self.seek_unread();
+            }
+            "newer" if self.unread_scope(c) => self.newer_page(),
+            "seen" if self.foreground && self.chat!=0 && n(&c["chat"])==self.chat
+                && (c["generation"].is_null() || c["generation"]==self.generation)
+                && (c["topic"].is_null() || c["topic"]==self.topic_id())
+                && (c["page"].is_null() || c["page"]==self.history.page)
+                && !self.history.seeking_unread && !self.history.suppress_seen => {
+                self.auto_visible(c);
                 let ids:Vec<i64>=array(&c["ids"]).iter().map(n).filter(|k|
                     self.history.rows.get(k).is_some_and(|m| m["ephemeral"]!=true && m["out"]!=true)
                     && *k>self.history.read).collect();
@@ -722,16 +863,29 @@ impl Engine {
                 let preview = self.history.rows.get(&id).and_then(|row| sticker_preview(row, n(&c["file"])));
                 if self.foreground && self.chat == n(&c["chat"]) {
                     if let Some(preview) = preview {
-                        self.send(json!({"@type":"downloadFile","file_id":preview["file"],"priority":1,"offset":0,"limit":262144,"synchronous":true,
+                        let limit = sticker_download_limit(&self.history.rows[&id]["media"], n(&preview["file"]), STICKER_LIMIT);
+                        if !self.preview_fits_viewer(n(&preview["file"]),limit) {
+                            self.events.push(json!({"event":"stickerThumb","token":c["token"],"path":""}));
+                            return;
+                        }
+                        self.send(json!({"@type":"downloadFile","file_id":preview["file"],"priority":1,"offset":0,"limit":limit,"synchronous":true,
                             "@extra":["stickerThumbFile",c["token"],self.generation,id,preview["format"],preview["file"]]}));
                         return;
                     }
                 }
                 self.events.push(json!({"event":"stickerThumb","token":c["token"],"path":""}));
             }
+            "cancelEmojiMotion" => self.cancel_emoji_motion(Some(n(&c["token"]))),
             "emojiThumb" => {
                 if self.foreground && n(&c["emoji"])!=0 {
-                    self.send(json!({"@type":"getCustomEmojiStickers","custom_emoji_ids":[c["emoji"]],"@extra":["emojiThumbMeta",c["token"],c["emoji"]]}));
+                    let mode=if c["reaction"]!=true {""} else if c["animate"]==true {"motion"} else {"still"};
+                    if mode=="motion" {
+                        // Android has two requests in flight. Bound abandoned metadata lookups too.
+                        if self.emoji_motion.len()>=8 { self.emoji_motion.remove(0); }
+                        self.emoji_motion.push(n(&c["token"]));
+                    }
+                    self.send(json!({"@type":"getCustomEmojiStickers","custom_emoji_ids":[c["emoji"]],
+                        "@extra":["emojiThumbMeta",c["token"],c["emoji"],mode,self.generation]}));
                 } else { self.events.push(json!({"event":"emojiThumb","token":c["token"],"emoji":c["emoji"],"path":""})); }
             }
             "secret" if id>0 => self.send(json!({"@type":"createNewSecretChat","user_id":id,"@extra":["secret",self.generation]})),

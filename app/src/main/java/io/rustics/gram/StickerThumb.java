@@ -1,15 +1,11 @@
 package io.rustics.gram;
 
-import android.content.BroadcastReceiver;
 import android.content.Context;
-import android.content.Intent;
-import android.content.IntentFilter;
 import android.graphics.Bitmap;
 import android.graphics.Rect;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.LruCache;
 import android.view.Gravity;
@@ -61,12 +57,9 @@ final class StickerThumb {
     private static int epoch = -1;
     private static volatile int generation;
     private static volatile boolean moving;
-    private static Context receiverContext;
-    private static final BroadcastReceiver powerChanged = new BroadcastReceiver() {
-        @Override public void onReceive(Context context, Intent intent) {
-            reconcile();
-            wake();
-        }
+    private static final Runnable motionChanged = () -> {
+        reconcile();
+        wake();
     };
 
     private static final class Source {
@@ -171,15 +164,10 @@ final class StickerThumb {
             return visibleRect.width() >= getWidth() / 2 && visibleRect.height() >= getHeight() / 2;
         }
 
-        private boolean powerSave() {
-            PowerManager power = (PowerManager) getContext().getSystemService(Context.POWER_SERVICE);
-            return power != null && power.isPowerSaveMode();
-        }
-
         private boolean playable() {
             return boundEpoch == epoch && images.get(file) != null &&
                     StickerAnimationPolicy.eligible(moving, getWindowVisibility() == VISIBLE && hasWindowFocus(),
-                            onScreen(), powerSave(), motionFile, motionFormat) &&
+                            onScreen(), MotionSettings.blocked(), motionFile, motionFormat) &&
                     !blocked(motionFailed, motionFile) && !blocked(retryAfter, motionFile);
         }
 
@@ -250,7 +238,7 @@ final class StickerThumb {
             super.onWindowFocusChanged(focused);
             if (image == null) return;
             if (!focused) { slots.remove(this); stopMotion(); queueReconcile(); }
-            else schedule();
+            else { MotionSettings.refresh(); schedule(); }
         }
 
         @Override protected void onWindowVisibilityChanged(int visibility) {
@@ -275,21 +263,11 @@ final class StickerThumb {
 
     private static void register(Preview view) {
         views.put(view, Boolean.TRUE);
-        if (receiverContext != null) return;
-        Context app = view.getContext().getApplicationContext();
-        try {
-            IntentFilter filter = new IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED);
-            if (Build.VERSION.SDK_INT >= 33)
-                app.registerReceiver(powerChanged, filter, Context.RECEIVER_NOT_EXPORTED);
-            else app.registerReceiver(powerChanged, filter);
-            receiverContext = app;
-        } catch (RuntimeException ignored) {}
+        MotionSettings.watch(view.getContext(), motionChanged);
     }
 
     private static void unregisterIfEmpty() {
-        if (!views.isEmpty() || receiverContext == null) return;
-        try { receiverContext.unregisterReceiver(powerChanged); } catch (RuntimeException ignored) {}
-        receiverContext = null;
+        if (views.isEmpty()) MotionSettings.unwatch(motionChanged);
     }
 
     private static boolean blocked(LruCache<Long, Long> failures, long file) {

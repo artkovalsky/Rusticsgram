@@ -1,6 +1,10 @@
 use serde_json::{json, Value as V};
 use std::collections::BTreeMap;
 
+#[cfg(test)]
+#[path = "narrow_model_tests.rs"]
+mod narrow_model_tests;
+
 pub const WINDOW: usize = 96;
 pub const CHAT_LIMIT: usize = 512;
 
@@ -59,7 +63,16 @@ pub fn photo(photo: &V) -> &V {
 
 pub fn file_info(kind: &str, file: &V) -> V {
     let size = n(&file["size"]).max(n(&file["expected_size"]));
-    json!({"kind":kind,"file":n(&file["id"]),"size":size})
+    let mut info = json!({"kind":kind,"file":n(&file["id"]),"size":size});
+    let local = &file["local"];
+    if n(&file["size"]) <= 0
+        || local["can_be_downloaded"] == false
+        || local["is_downloading_active"] == true
+        || local["is_downloading_completed"] == true
+    {
+        info["manualOnly"] = json!(true);
+    }
+    info
 }
 
 fn audio_metadata(audio: &V) -> (String, String) {
@@ -283,8 +296,10 @@ pub fn chat(c: &V) -> V {
         "avatar": s(&c["photo"]["minithumbnail"]["data"]),
         "avatarFile": n(&c["photo"]["small"]["id"]),
         "outbox": n(&c["last_read_outbox_message_id"]),
+        "readInbox": n(&c["last_read_inbox_message_id"]), "last": n(&last["id"]),
         "id": n(&c["id"]), "title": clip(s(&c["title"]), 128),
         "user": n(&t["user_id"]), "secret": n(&t["secret_chat_id"]), "supergroup": n(&t["supergroup_id"]),
+        "basicGroup": n(&t["basic_group_id"]),
         "timer": n(&c["message_auto_delete_time"]),
         "protected": c["has_protected_content"] == true,
         "replyMarkupMessage": n(&c["reply_markup_message_id"]),
@@ -303,7 +318,147 @@ pub fn chat(c: &V) -> V {
     row
 }
 
+// TDLib entity offsets and Android spans both use UTF-16 code units. Keep the
+// visible part of an entity when its end falls beyond the display limit.
+fn display_entities(formatted: &V, visible: &str, prefix: usize) -> V {
+    let source = s(&formatted["text"]);
+    let visible_len = visible.encode_utf16().count();
+    let source_len = source.encode_utf16().count();
+    let limit = if visible != source && visible.ends_with('…') {
+        visible_len.saturating_sub(1)
+    } else {
+        visible_len
+    };
+    json!(array(&formatted["entities"])
+        .iter()
+        .filter_map(|e| {
+            let start = usize::try_from(e["offset"].as_u64()?).ok()?;
+            let len = usize::try_from(e["length"].as_u64()?).ok()?;
+            let end = start.checked_add(len)?;
+            if len == 0 || start >= limit || start >= source_len {
+                return None;
+            }
+            if end > limit.min(source_len)
+                && matches!(
+                    ty(&e["type"]),
+                    "textEntityTypeUrl" | "textEntityTypeTextUrl" | "textEntityTypeCustomEmoji"
+                )
+            {
+                return None;
+            }
+            let mut entity = e.clone();
+            entity["offset"] = json!(start.checked_add(prefix)?);
+            entity["length"] = json!(end.min(limit).min(source_len) - start);
+            Some(entity)
+        })
+        .collect::<Vec<_>>())
+}
+
+// The pinned TDLib defaults message_reply_quote_length_max to 1024.
+const QUOTE_LIMIT: usize = 1024;
+const MAX_QUOTE_BLOCKS: usize = 32;
+
+// TDLib can provide a quote from a rich message with an empty formattedText.
+// Flatten its supported inline nodes while retaining UTF-16 entity offsets.
+fn rich_quote(nodes: &V) -> V {
+    fn append_text(value: &str, text: &mut String, remaining: &mut usize) {
+        for ch in value.chars().take(*remaining) {
+            text.push(ch);
+            *remaining -= 1;
+        }
+    }
+    fn append(
+        node: &V,
+        text: &mut String,
+        entities: &mut Vec<V>,
+        remaining: &mut usize,
+        depth: usize,
+    ) {
+        if *remaining == 0 || depth >= 32 {
+            return;
+        }
+        let start = text.encode_utf16().count();
+        let kind = match ty(node) {
+            "richTextPlain" => {
+                append_text(s(&node["text"]), text, remaining);
+                None
+            }
+            "richTextCustomEmoji" => {
+                append_text(s(&node["alternative_text"]), text, remaining);
+                Some(
+                    json!({"@type": "textEntityTypeCustomEmoji", "custom_emoji_id": node["custom_emoji_id"]}),
+                )
+            }
+            "richTextMathematicalExpression" => {
+                append_text(s(&node["expression"]), text, remaining);
+                None
+            }
+            "richTexts" => {
+                for child in array(&node["texts"]) {
+                    append(child, text, entities, remaining, depth + 1);
+                    if *remaining == 0 {
+                        break;
+                    }
+                }
+                None
+            }
+            kind @ ("richTextBold"
+            | "richTextItalic"
+            | "richTextUnderline"
+            | "richTextStrikethrough"
+            | "richTextSpoiler"
+            | "richTextSubscript"
+            | "richTextSuperscript"
+            | "richTextDateTime") => {
+                append(&node["text"], text, entities, remaining, depth + 1);
+                let entity = match kind {
+                    "richTextBold" => Some("textEntityTypeBold"),
+                    "richTextItalic" => Some("textEntityTypeItalic"),
+                    "richTextUnderline" => Some("textEntityTypeUnderline"),
+                    "richTextStrikethrough" => Some("textEntityTypeStrikethrough"),
+                    "richTextSpoiler" => Some("textEntityTypeSpoiler"),
+                    _ => None,
+                };
+                entity.map(|name| json!({"@type": name}))
+            }
+            _ => None,
+        };
+        let length = text.encode_utf16().count() - start;
+        if let Some(kind) = kind.filter(|_| length > 0) {
+            entities.push(
+                json!({"@type": "textEntity", "offset": start, "length": length, "type": kind}),
+            );
+        }
+    }
+    let mut text = String::new();
+    let mut entities = Vec::new();
+    // One extra character lets clip() mark a truncated quote.
+    let mut remaining = QUOTE_LIMIT + 1;
+    // Each top-level element quotes a separate block. Inline richTexts above
+    // concatenate their children. Count the inserted LF in subsequent offsets.
+    for node in array(nodes).iter().take(MAX_QUOTE_BLOCKS) {
+        let before = text.len();
+        if before > 0 {
+            text.push('\n');
+        }
+        let start = text.len();
+        append(node, &mut text, &mut entities, &mut remaining, 0);
+        if text.len() == start {
+            text.truncate(before);
+        }
+        if remaining == 0 {
+            break;
+        }
+    }
+    json!({"text": text, "entities": entities})
+}
+
 pub fn content(row: &mut V, c: &V) {
+    // updateMessageContent reuses an existing history row.
+    if let Some(fields) = row.as_object_mut() {
+        fields.remove("thumbWidth");
+        fields.remove("thumbHeight");
+    }
     row["sendPermission"] = json!(match ty(c) {
         "messagePhoto" => "can_send_photos",
         "messageVideo" => "can_send_videos",
@@ -318,6 +473,7 @@ pub fn content(row: &mut V, c: &V) {
     });
     // Ephemeral media must never go through the ordinary download/viewer path.
     if row["ephemeral"] == true || c["is_secret"] == true {
+        row["reply"] = V::Null;
         row["animatedEmoji"] = json!(false);
         row["text"] = json!("Исчезающее сообщение · просмотр пока недоступен");
         row["textStart"] = V::Null;
@@ -338,42 +494,28 @@ pub fn content(row: &mut V, c: &V) {
         };
         let spoiler = has_spoiler(formatted);
         row["spoiler"] = json!(spoiler || c["has_spoiler"] == true);
-        let thumb = if c["has_spoiler"] == true || c["is_secret"] == true {
-            ""
+        let mini = if c["has_spoiler"] == true || c["is_secret"] == true {
+            &V::Null
         } else {
             match ty(c) {
-                "messagePhoto" => s(&c["photo"]["minithumbnail"]["data"]),
-                "messageVideo" => s(&c["video"]["minithumbnail"]["data"]),
-                "messageAnimation" => s(&c["animation"]["minithumbnail"]["data"]),
-                "messageVideoNote" => s(&c["video_note"]["minithumbnail"]["data"]),
-                _ => "",
+                "messagePhoto" => &c["photo"]["minithumbnail"],
+                "messageVideo" => &c["video"]["minithumbnail"],
+                "messageAnimation" => &c["animation"]["minithumbnail"],
+                "messageVideoNote" => &c["video_note"]["minithumbnail"],
+                _ => &V::Null,
             }
         };
+        let thumb = s(&mini["data"]);
         row["thumb"] = json!(thumb);
-        let source = s(&formatted["text"]);
+        if !thumb.is_empty() {
+            row["thumbWidth"] = json!(n(&mini["width"]).max(0));
+            row["thumbHeight"] = json!(n(&mini["height"]).max(0));
+        }
         let rendered = s(&row["text"]);
         let prefix = start.map(|i| rendered[..i].encode_utf16().count());
         let visible = start.map_or("", |i| &rendered[i..]);
-        let visible_len = visible.encode_utf16().count();
-        let source_len = source.encode_utf16().count();
-        row["entities"] = json!(array(&formatted["entities"])
-            .iter()
-            .filter_map(|e| {
-                let start = e["offset"].as_u64()? as usize;
-                let len = e["length"].as_u64()? as usize;
-                let limit = if visible.ends_with('…') && source_len > visible_len {
-                    visible_len.saturating_sub(1)
-                } else {
-                    visible_len
-                };
-                if start.checked_add(len)? > limit {
-                    return None;
-                }
-                let mut entity = e.clone();
-                entity["offset"] = json!(start + prefix?);
-                Some(entity)
-            })
-            .collect::<Vec<_>>());
+        row["entities"] =
+            prefix.map_or_else(|| json!([]), |p| display_entities(formatted, visible, p));
     }
     crate::engine::cards::apply(row, c);
     crate::engine::polls::apply(row, c);
@@ -438,6 +580,34 @@ pub fn message(m: &V, sender: &str) -> V {
         row["inlineKeyboard"] = inline_keyboard(&m["reply_markup"]);
     }
     content(&mut row, &m["content"]);
+    let reply = &m["reply_to"];
+    if ty(reply) == "messageReplyToMessage"
+        && !timed_text
+        && row["ephemeral"] != true
+        && m["content"]["is_secret"] != true
+    {
+        row["reply"] = json!({"id": n(&reply["message_id"])});
+        let quote = &reply["quote"];
+        let rich;
+        let mut limit = QUOTE_LIMIT;
+        let formatted =
+            if s(&quote["text"]["text"]).is_empty() && !array(&quote["rich_texts"]).is_empty() {
+                // TDLib counts the quoted characters without the block separators.
+                limit += array(&quote["rich_texts"]).len().min(MAX_QUOTE_BLOCKS) - 1;
+                rich = rich_quote(&quote["rich_texts"]);
+                &rich
+            } else {
+                &quote["text"]
+            };
+        let text = clip(s(&formatted["text"]), limit);
+        if !text.is_empty() {
+            row["reply"]["quote"] = json!({
+                "manual": quote["is_manual"] == true,
+                "entities": display_entities(formatted, &text, 0),
+                "text": text
+            });
+        }
+    }
     if row["card"].is_object() {
         row["cardExport"] = json!(m["can_be_saved"] == true);
     }
@@ -461,7 +631,13 @@ pub struct History {
     pub rows: BTreeMap<i64, V>,
     pub loading: bool,
     pub older: bool,
+    pub newer: bool,
     pub detached: bool,
+    pub seeking_unread: bool,
+    pub unread_scanned: i64,
+    pub unread_stalls: u8,
+    pub unread_focus: i64,
+    pub suppress_seen: bool,
     pub page: u64,
     pub read: i64,
     pub deleted: Vec<i64>,
@@ -473,6 +649,7 @@ impl History {
             if prepend {
                 self.rows.pop_last();
                 self.detached = true;
+                self.newer = true;
             } else {
                 self.rows.pop_first();
                 self.older = true;

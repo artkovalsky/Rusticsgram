@@ -24,6 +24,14 @@ pub(super) struct Music {
 }
 
 impl Music {
+    pub(super) fn downloading(&self, file: i64) -> bool {
+        self.stage == Stage::Downloading && self.files.get(&self.current) == Some(&file)
+    }
+
+    pub(super) fn has_session(&self) -> bool {
+        !self.files.is_empty()
+    }
+
     pub(super) fn busy(&self) -> bool {
         matches!(self.stage, Stage::Checking | Stage::Downloading)
     }

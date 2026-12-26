@@ -72,8 +72,14 @@ impl Engine {
                     }
                 };
                 out["status"] = json!(status);
-            } else if n(&u["member_count"]) > 0 {
-                out["status"] = json!(format!("Участников: {}", n(&u["member_count"])));
+            } else {
+                out["manage"] = json!(self
+                    .chats
+                    .get(&self.chat)
+                    .is_some_and(|chat| community::may_manage(chat, u)));
+                if n(&u["member_count"]) > 0 {
+                    out["status"] = json!(format!("Участников: {}", n(&u["member_count"])));
+                }
             }
         } else if tag == "profileFull" {
             out["description"] = json!(clip(

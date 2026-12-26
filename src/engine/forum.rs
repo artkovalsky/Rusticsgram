@@ -26,6 +26,25 @@ impl Engine {
         );
     }
 
+    pub(super) fn refresh_missing_topic_counts(&mut self) {
+        if !self.foreground || self.history.seeking_unread {
+            return;
+        }
+        let Some(forum) = &mut self.forum else { return };
+        let mut missing = Vec::new();
+        for (&id, topic) in &forum.topics {
+            if (forum.selected == 0 || forum.selected == id)
+                && topic["unread"].is_null()
+                && forum.count_requests.insert(id)
+            {
+                missing.push(id);
+            }
+        }
+        for id in missing {
+            self.forum_count(id, false);
+        }
+    }
+
     pub(super) fn topic_id(&self) -> i64 {
         self.forum.as_ref().map_or(0, |forum| forum.selected)
     }
@@ -102,7 +121,7 @@ impl Engine {
                 }
                 "supergroup" => {
                     self.update_forum_member(value);
-                    self.open_history();
+                    self.open_history(extra[2] == true);
                 }
                 _ => {
                     self.error("Не удалось открыть группу. Попробуйте ещё раз.");
@@ -123,6 +142,12 @@ impl Engine {
                         && n(&value["last_read_inbox_message_id"]) >= n(&topic["read"])
                     {
                         topic["unread"] = value["unread_count"].clone();
+                        topic["read"] = value["last_read_inbox_message_id"].clone();
+                        topic["last"] = json!(n(&value["last_message"]["id"]));
+                        if forum.selected == id {
+                            self.history.read = self.history.read.max(n(&topic["read"]));
+                            self.dirty_history = true;
+                        }
                     } else if extra[3] != true && topic["unread"].is_null() && self.foreground {
                         repeat = forum.count_requests.insert(id);
                     }
@@ -183,6 +208,10 @@ impl Engine {
     }
 
     pub(super) fn open_topic(&mut self, id: i64) {
+        self.open_topic_with_unread(id, false);
+    }
+
+    pub(super) fn open_topic_with_unread(&mut self, id: i64, open_unread: bool) {
         self.clear_chat_search();
         self.clear_shared_media();
         self.selection = None;
@@ -200,7 +229,10 @@ impl Engine {
         forum.count_requests.clear();
         self.clear_message_actions();
         self.generation += 1;
-        self.history_page(0);
+        if !open_unread || !self.seek_unread() {
+            self.history_page(0);
+            self.refresh_missing_topic_counts();
+        }
         self.dirty_history = true;
     }
 
@@ -222,9 +254,30 @@ impl Engine {
             id,
             json!({"id":id,"title":clip(s(&info["name"]),128),
             "closed":info["is_closed"]==true,"owned":info["is_outgoing"]==true,
-            "read":n(&value["last_read_inbox_message_id"])}),
+            "read":n(&value["last_read_inbox_message_id"]),"unread":value["unread_count"],
+            "last":n(&value["last_message"]["id"]),"outbox":n(&value["last_read_outbox_message_id"])}),
         );
         self.open_topic(id);
+        true
+    }
+
+    pub(super) fn apply_unread_topic(&mut self, value: &V) -> bool {
+        if n(&value["info"]["chat_id"]) != self.chat {
+            return false;
+        }
+        let Some(topic) = self
+            .forum
+            .as_mut()
+            .and_then(|f| f.topics.get_mut(&n(&value["info"]["forum_topic_id"])))
+        else {
+            return false;
+        };
+        let read = n(&value["last_read_inbox_message_id"]);
+        if read >= n(&topic["read"]) && n(&value["last_message"]["id"]) >= n(&topic["last"]) {
+            topic["read"] = json!(read);
+            topic["unread"] = value["unread_count"].clone();
+            topic["last"] = json!(n(&value["last_message"]["id"]));
+        }
         true
     }
 
@@ -300,9 +353,9 @@ impl Engine {
                 topic["unread"] = json!(unread);
             } else if n(&topic["last"]) > 0 && n(&topic["read"]) >= n(&topic["last"]) {
                 topic["unread"] = json!(0);
-            } else if n(&topic["read"]) > old_read && forum.selected == 0 && self.foreground {
+            } else if n(&topic["read"]) > old_read {
                 topic["unread"] = V::Null;
-                refresh_count = forum.count_requests.insert(id);
+                refresh_count = self.foreground && forum.count_requests.insert(id);
             }
             if forum.selected == id {
                 self.history.read = self.history.read.max(n(&topic["read"]));
@@ -349,6 +402,9 @@ impl Engine {
         }
         if forum.selected == 0 {
             forum.dirty = true;
+        } else if forum.selected == n(&topic["id"]) {
+            // A detached window skips the new row, but still shows its unread count.
+            self.dirty_history = true;
         }
     }
 

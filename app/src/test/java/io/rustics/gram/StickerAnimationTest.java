@@ -206,7 +206,7 @@ public class StickerAnimationTest {
         }
     }
 
-    private File animatedSticker() throws Exception {
+    static File animatedSticker(TemporaryFolder files) throws Exception {
         File file = files.newFile("animated.tgs");
         String json = "{\"v\":\"5.7.4\",\"fr\":30,\"ip\":0,\"op\":30,\"w\":64,\"h\":64," +
                 "\"nm\":\"test\",\"ddd\":0,\"assets\":[],\"layers\":[{" +
@@ -243,7 +243,7 @@ public class StickerAnimationTest {
 
     @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
     public void tgsPlaybackStopsOnScrollVisibilityAndWindowFocusLoss() throws Exception {
-        File sticker = animatedSticker();
+        File sticker = animatedSticker(files);
         ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).setup();
         Activity activity = controller.get();
         float animationScale = Settings.Global.getFloat(activity.getContentResolver(),
@@ -297,9 +297,18 @@ public class StickerAnimationTest {
             waitForAnimation(view);
             LottieDrawable third = animation(view);
 
-            controller.pause().stop().windowFocusChanged(false);
+            AppSettings.preferences(activity).edit().putBoolean("accessibility.reduceMotion",true).apply();
+            advance();
             assertNull(animation(view));
             assertFalse(third.isAnimating());
+            assertNotNull(bitmap(view));
+            AppSettings.preferences(activity).edit().remove("accessibility.reduceMotion").apply();
+            waitForAnimation(view);
+            LottieDrawable fourth = animation(view);
+
+            controller.pause().stop().windowFocusChanged(false);
+            assertNull(animation(view));
+            assertFalse(fourth.isAnimating());
             assertEquals(1, transport.files.size());
         } finally {
             StickerThumb.reset();

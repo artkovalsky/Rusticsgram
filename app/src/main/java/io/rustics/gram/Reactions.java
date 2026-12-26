@@ -7,6 +7,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.BaseAdapter;
+import android.widget.AbsListView;
 import android.widget.TextView;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -55,7 +56,7 @@ final class Reactions {
             public View getView(int position,View convertView,ViewGroup parent){
                 TextView view=(TextView)convertView;
                 if(view==null){
-                    view=host.ui.text("",18,host.ui.ink,false);
+                    view=new ReactionText(host.ui,18,host.ui.ink);
                     host.ui.pad(view,22,10);
                     view.setGravity(Gravity.CENTER_VERTICAL);
                     view.setMinHeight(host.ui.dp(48));
@@ -66,6 +67,15 @@ final class Reactions {
                 return view;
             }
         };
+    }
+    static void showList(AlertDialog.Builder builder){
+        AlertDialog dialog=builder.show();
+        dialog.getListView().setOnScrollListener(new AbsListView.OnScrollListener(){
+            @Override public void onScroll(AbsListView list,int first,int count,int total){}
+            @Override public void onScrollStateChanged(AbsListView list,int state){
+                ReactionText.scrolling(list,state!=SCROLL_STATE_IDLE);
+            }
+        });
     }
     static void show(MainActivity host, JSONObject available, JSONArray current, Choice choice) {
         ArrayList<JSONObject> types=new ArrayList<>();
@@ -87,7 +97,7 @@ final class Reactions {
         if(types.isEmpty()){host.notice("Нет доступных реакций");return;}
         String[] suffixes=new String[types.size()];
         for(int i=0;i<suffixes.length;i++)suffixes[i]=selected.get(i)?"  ✓":"";
-        new AlertDialog.Builder(host).setTitle("Реакция").setAdapter(rows(host,types,suffixes),
-                (d,i)->choice.choose(types.get(i),selected.get(i))).setNegativeButton("Отмена",null).show();
+        showList(new AlertDialog.Builder(host).setTitle("Реакция").setAdapter(rows(host,types,suffixes),
+                (d,i)->choice.choose(types.get(i),selected.get(i))).setNegativeButton("Отмена",null));
     }
 }

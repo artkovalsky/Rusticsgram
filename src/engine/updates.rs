@@ -1,5 +1,30 @@
 use super::*;
 
+fn emoji_asset<'a>(sticker: &'a V, mode: &str) -> Option<(i64, &'a str)> {
+    let original = &sticker["sticker"];
+    let thumb = &sticker["thumbnail"];
+    let size = |file: &V| n(&file["size"]).max(n(&file["expected_size"]));
+    let usable = |file: &V| n(&file["id"]) > 0 && size(file) <= EMOJI_LIMIT;
+    let format = ty(&sticker["format"]);
+    let animated = matches!(format, "stickerFormatTgs" | "stickerFormatWebm");
+    if mode == "motion" && usable(original) && size(original) > 0 && animated {
+        return Some((n(&original["id"]), format));
+    }
+    if matches!(
+        ty(&thumb["format"]),
+        "thumbnailFormatWebp" | "thumbnailFormatJpeg" | "thumbnailFormatPng"
+    ) && usable(&thumb["file"])
+    {
+        return Some((n(&thumb["file"]["id"]), "image"));
+    }
+    // Ordinary inline text keeps its original static fallback. In a reaction
+    // neither battery saver nor an unknown size may trigger an animation fetch.
+    if usable(original) && ((mode.is_empty() && animated) || format == "stickerFormatWebp") {
+        return Some((n(&original["id"]), format));
+    }
+    None
+}
+
 fn user_name(u: &V) -> String {
     clip(
         format!("{} {}", s(&u["first_name"]), s(&u["last_name"])).trim(),
@@ -112,6 +137,25 @@ impl Engine {
         {
             return;
         }
+        if !history && (self.history.seeking_unread || self.history.suppress_seen) {
+            if self.topic_id() == 0 && m["sending_state"].is_null() {
+                if let Some(chat) = self.chats.get_mut(&self.chat) {
+                    if id > n(&chat["last"]) {
+                        chat["last"] = json!(id);
+                    }
+                }
+            }
+            if let Some((&last, _)) = self.history.rows.last_key_value() {
+                if id > last {
+                    self.history.newer = true;
+                    self.history.detached = true;
+                }
+            } else {
+                self.history.detached = true;
+            }
+            self.dirty_history = true;
+            return;
+        }
         if history && self.history.rows.contains_key(&id) {
             return;
         }
@@ -153,6 +197,12 @@ impl Engine {
             _ => "",
         };
         let mut row = message(m, name);
+        if !row["media"].is_null()
+            && m["can_be_saved"] == true
+            && m["auto_delete_in"].as_f64().unwrap_or_default() == 0.0
+        {
+            row["autoDownload"] = json!(true);
+        }
         if !m["forward_info"].is_null() {
             row["forward"] = json!(clip(
                 if forward.is_empty() {
@@ -235,9 +285,43 @@ impl Engine {
         self.error(&clip(msg, 180));
     }
     fn handle_response(&mut self, u: &V) {
+        if self.diagnostics_response(u) {
+            return;
+        }
         let extra = &u["@extra"];
         let tag = s(&extra[0]);
+        if matches!(tag, "proxy" | "noProxy") && ty(u) == "error" {
+            self.diagnostics_proxy_error(u);
+            return;
+        }
         let key = n(&extra[1]);
+        if matches!(ty(u), "file" | "error") {
+            if let Some(index) = self
+                .file_consumers
+                .iter()
+                .position(|(_, pending)| pending == extra)
+            {
+                self.file_consumers.swap_remove(index);
+            } else if tag == "emojiThumbFile" && extra[7] == true {
+                // Cancellation already completed this request on the UI.
+                return;
+            }
+        }
+        if tag == "me" && self.auth != "Ready" {
+            return;
+        }
+        if tag == "autoFile" {
+            self.auto_response(extra);
+            return;
+        }
+        if matches!(tag, "cacheRead" | "cacheWrite") {
+            self.cache_response(u);
+            return;
+        }
+        if tag == "community" {
+            self.community_response(u);
+            return;
+        }
         if tag == "album" {
             self.album_response(u);
             return;
@@ -312,6 +396,18 @@ impl Engine {
         }
         if tag == "chatSearch" {
             self.chat_search_response(u);
+            return;
+        }
+        if matches!(
+            tag,
+            "unreadSeek"
+                | "unreadFocus"
+                | "unreadTopic"
+                | "unreadRetry"
+                | "historyNewer"
+                | "newerCheck"
+        ) {
+            self.unread_response(u);
             return;
         }
         if tag == "sharedMedia" {
@@ -445,7 +541,7 @@ impl Engine {
                 && ty(u) == "file"
                 && n(&u["id"]) == n(&extra[5])
                 && u["local"]["is_downloading_completed"] == true
-                && n(&u["size"]) <= 262144
+                && n(&u["size"]) <= STICKER_LIMIT
             {
                 s(&u["local"]["path"])
             } else {
@@ -456,10 +552,23 @@ impl Engine {
             );
             return;
         }
-        if matches!(tag, "emojiThumbMeta" | "emojiThumbFile") && ty(u) == "error" {
-            self.events
-                .push(json!({"event":"emojiThumb","token":extra[1],"emoji":extra[2],"path":""}));
-            return;
+        if matches!(tag, "emojiThumbMeta" | "emojiThumbFile") {
+            let mut cancelled =
+                !self.foreground || self.auth != "Ready" || extra[4] != self.generation;
+            if tag == "emojiThumbMeta" && extra[3] == "motion" {
+                if let Some(position) = self.emoji_motion.iter().position(|&token| token == key) {
+                    self.emoji_motion.swap_remove(position);
+                } else {
+                    cancelled = true;
+                }
+            }
+            if cancelled || ty(u) == "error" {
+                self.events.push(
+                    json!({"event":"emojiThumb","token":extra[1],"emoji":extra[2],
+                    "path":"","cancelled":cancelled}),
+                );
+                return;
+            }
         }
         if ty(u) == "error" {
             if tag == "forwardCheck" {
@@ -494,30 +603,16 @@ impl Engine {
                 let sticker = array(&u["stickers"])
                     .iter()
                     .find(|st| n(&st["full_type"]["custom_emoji_id"]) == n(&extra[2]));
-                let candidate = sticker.and_then(|st| {
-                    let thumb = &st["thumbnail"];
-                    if matches!(
-                        ty(&thumb["format"]),
-                        "thumbnailFormatWebp" | "thumbnailFormatJpeg" | "thumbnailFormatPng"
-                    ) && n(&thumb["file"]["id"]) != 0
-                        && n(&thumb["file"]["size"]) <= 131072
-                        && n(&thumb["file"]["expected_size"]) <= 131072
-                    {
-                        Some((&thumb["file"], "image"))
-                    } else if matches!(
-                        ty(&st["format"]),
-                        "stickerFormatWebp" | "stickerFormatTgs" | "stickerFormatWebm"
-                    ) {
-                        Some((&st["sticker"], ty(&st["format"])))
-                    } else {
-                        None
-                    }
-                });
-                if let Some((file, format)) = candidate.filter(|(f, _)| {
-                    n(&f["id"]) != 0 && n(&f["size"]) <= 131072 && n(&f["expected_size"]) <= 131072
-                }) {
-                    self.send(json!({"@type":"downloadFile","file_id":file["id"],"priority":1,"offset":0,"limit":131072,"synchronous":true,
-                        "@extra":["emojiThumbFile",extra[1],extra[2],format]}));
+                if let Some((file, format)) = sticker
+                    .and_then(|st| emoji_asset(st, s(&extra[3])))
+                    .filter(|(file, _)| self.preview_fits_viewer(*file, EMOJI_LIMIT))
+                {
+                    let repaint =
+                        sticker.is_some_and(|st| st["full_type"]["needs_repainting"] == true);
+                    let motion = extra[3] == "motion"
+                        && matches!(format, "stickerFormatTgs" | "stickerFormatWebm");
+                    self.send(json!({"@type":"downloadFile","file_id":file,"priority":1,"offset":0,"limit":EMOJI_LIMIT,"synchronous":true,
+                        "@extra":["emojiThumbFile",extra[1],extra[2],format,extra[4],file,repaint,motion]}));
                 } else {
                     self.events.push(
                         json!({"event":"emojiThumb","token":extra[1],"emoji":extra[2],"path":""}),
@@ -525,14 +620,17 @@ impl Engine {
                 }
             }
             "emojiThumbFile" => {
-                let path =
-                    if u["local"]["is_downloading_completed"] == true && n(&u["size"]) <= 131072 {
-                        s(&u["local"]["path"])
-                    } else {
-                        ""
-                    };
+                let path = if ty(u) == "file"
+                    && u["id"] == extra[5]
+                    && u["local"]["is_downloading_completed"] == true
+                    && n(&u["size"]).max(n(&u["expected_size"])) <= EMOJI_LIMIT
+                {
+                    s(&u["local"]["path"])
+                } else {
+                    ""
+                };
                 self.events.push(
-                    json!({"event":"emojiThumb","token":extra[1],"emoji":extra[2],"path":path,"format":extra[3]}),
+                    json!({"event":"emojiThumb","token":extra[1],"emoji":extra[2],"path":path,"format":extra[3],"repaint":extra[6]==true}),
                 );
             }
             "reactionPeople"
@@ -583,7 +681,8 @@ impl Engine {
             "me" => {
                 self.me = n(&u["id"]);
                 self.dirty_history |= self.me != 0 && self.chat == self.me;
-                self.events.push(json!({"event":"me","name":user_name(u)}));
+                self.events
+                    .push(json!({"event":"me","id":self.me,"name":user_name(u)}));
             }
             "storySelf" if n(&u["id"]) == self.me && self.me > 0 => {
                 self.send(json!({"@type":"canPostStory","chat_id":self.me,"@extra":["canPost",self.generation,extra[2]]}));
@@ -647,13 +746,18 @@ impl Engine {
                         return;
                     }
                     self.history.rows.clear();
-                    self.history.detached = true;
                     self.chat_search.focus = from;
                 }
                 for m in page {
                     self.put_message(m, true);
                 }
                 self.history.trim(from != 0);
+                if extra[4] == true {
+                    let (_, _, last) = self.unread_snapshot();
+                    let newest = self.history.rows.last_key_value().map_or(0, |(&id, _)| id);
+                    self.history.newer = last == 0 || newest < last;
+                    self.history.detached = self.history.newer;
+                }
                 self.history.older = page.iter().any(|m| from == 0 || n(&m["id"]) < from);
                 self.history.deleted.clear();
                 // TDLib often serves just the last cached message on first open.
@@ -770,6 +874,20 @@ impl Engine {
                     self.events.push(json!({"event":"mediaCancelled"}));
                     return;
                 }
+                let max = n(&extra[3]);
+                if ty(u) == "file"
+                    && u["id"] == info["file"]
+                    && u["local"]["is_downloading_completed"] == false
+                    && self.download_limit < max
+                    && n(&u["local"]["download_offset"]) == 0
+                    && n(&u["local"]["downloaded_prefix_size"]) >= self.download_limit
+                    && n(&u["size"]) <= max
+                {
+                    // The prefix is complete, but TDLib only learned the file's
+                    // actual size during the download. Continue once, on tap only.
+                    self.request_media_file(info, max, max);
+                    return;
+                }
                 let mut source = src.clone();
                 if matches!(s(&info["kind"]), "gif" | "gifVideo") {
                     let Some(row) = row.filter(|r| {
@@ -832,7 +950,10 @@ impl Engine {
                         _ => "",
                     };
                     self.cancel_media();
-                    self.download(json!({"kind":kind,"file":st["sticker"]["id"],"size":st["sticker"]["size"]}),json!({"chat":self.chat,"message":extra[2]}));
+                    self.download(
+                        file_info(kind, &st["sticker"]),
+                        json!({"chat":self.chat,"message":extra[2]}),
+                    );
                 } else {
                     self.error("Emoji недоступен");
                 }
@@ -950,9 +1071,11 @@ impl Engine {
                 self.events.push(json!({"event":"alert","group":n(&u["notification_group_id"]),
                     "count":n(&u["total_count"]),"added":added,"silent":!audible||n(&u["notification_sound_id"])==0}));
             }
-            "updateConnectionState" => self
-                .events
-                .push(json!({"event":"connection","state":ty(&u["state"])})),
+            "updateConnectionState" => {
+                self.diagnostics_connection(ty(&u["state"]));
+                self.events
+                    .push(json!({"event":"connection","state":ty(&u["state"])}));
+            }
             "updateUser" => {
                 let user = &u["user"];
                 if self.users.len() >= 1024 {
@@ -1017,11 +1140,15 @@ impl Engine {
                             c["positions"] = u["positions"].clone();
                             c["order"] = json!(main_order(&u["positions"]));
                             c["date"] = json!(n(&u["last_message"]["date"]));
+                            c["last"] = json!(n(&u["last_message"]["id"]));
                             if n(&c["secret"]) == 0 {
                                 c["text"] = json!(preview(&u["last_message"]));
                             }
                         }
-                        "updateChatReadInbox" => c["unread"] = u["unread_count"].clone(),
+                        "updateChatReadInbox" => {
+                            c["unread"] = u["unread_count"].clone();
+                            c["readInbox"] = u["last_read_inbox_message_id"].clone();
+                        }
                         "updateChatReadOutbox" => {
                             c["outbox"] = u["last_read_outbox_message_id"].clone()
                         }
@@ -1064,9 +1191,17 @@ impl Engine {
                 } else if kind == "updateChatPosition" && n(&u["position"]["order"]) > 0 {
                     self.send(json!({"@type":"getChat","chat_id":id,"@extra":["lookup"]}));
                 }
+                if kind == "updateChatReadInbox" && id == self.chat && self.topic_id() == 0 {
+                    self.history.read = self.history.read.max(n(&u["last_read_inbox_message_id"]));
+                    self.dirty_history = true;
+                }
             }
             "updateForumTopic" | "updateForumTopicInfo" => self.update_forum(u),
-            "updateSupergroup" => self.update_forum_member(&u["supergroup"]),
+            "updateSupergroup" => {
+                self.community_role_update(&u["supergroup"]);
+                self.update_forum_member(&u["supergroup"]);
+            }
+            "updateBasicGroup" => self.community_role_update(&u["basic_group"]),
             "updateChatAction"
                 if self.chat == id
                     && !self.checking_forum
@@ -1192,6 +1327,18 @@ impl Engine {
             }
             _ => {}
         }
+        if id == self.chat
+            && self.chat != 0
+            && matches!(
+                kind,
+                "updateDeleteMessages"
+                    | "updateMessageContent"
+                    | "updateChatHasProtectedContent"
+                    | "updateChatMessageAutoDeleteTime"
+            )
+        {
+            self.prefetch();
+        }
     }
 
     pub fn flush(&mut self) -> Vec<V> {
@@ -1278,12 +1425,21 @@ impl Engine {
                 if let Some(topic) = self.topic_snapshot() {
                     chat["title"] = topic["title"].clone();
                     chat["outbox"] = topic["outbox"].clone();
+                    chat["readInbox"] = topic["read"].clone();
+                    chat["unread"] = topic["unread"].clone();
+                    chat["last"] = topic["last"].clone();
                     if self.topic_read_only(topic) {
                         chat["write"] = json!(false);
                         chat["mediaOnly"] = V::Null;
                     }
                 }
                 let rows = self.timeline();
+                let unread = self.history.unread_focus;
+                let focus = if unread > 0 {
+                    unread
+                } else {
+                    self.chat_search.focus
+                };
                 let (state, fingerprint) = self
                     .secret
                     .get(&n(&chat["secret"]))
@@ -1291,13 +1447,14 @@ impl Engine {
                     .unwrap_or_default();
                 self.events.push(
                     json!({"event":"history","chat":chat,"secretState":state,"keyHash":fingerprint,
-                    "items":rows,"older":self.history.older,"loading":self.history.loading,
+                    "items":rows,"older":self.history.older,"newer":self.history.newer,"loading":self.history.loading,
                     "detached":self.history.detached,"generation":self.generation,"topic":self.topic_id(),
-                    "focus":self.chat_search.focus,
+                    "page":self.history.page,"focus":focus,"unreadFocus":unread>0,
                     "replyKeyboard":self.reply_keyboard_snapshot()}),
                 );
             }
             self.chat_search.focus = 0;
+            self.history.unread_focus = 0;
             self.dirty_history = false;
         }
         std::mem::take(&mut self.events)

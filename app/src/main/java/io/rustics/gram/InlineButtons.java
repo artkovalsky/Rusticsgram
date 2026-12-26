@@ -18,9 +18,10 @@ final class InlineButtons extends LinearLayout {
 
     private final Ui ui;
     private final Press press;
-    private final int width;
+    private int width;
     private String previous="";
     private long message;
+    private JSONArray current;
 
     InlineButtons(Ui ui,Press press,int width){
         super(ui.ctx);
@@ -32,6 +33,7 @@ final class InlineButtons extends LinearLayout {
 
     void bind(long id,JSONArray keyboard){
         message=id;
+        current=keyboard;
         if(keyboard==null || keyboard.length()==0){
             setVisibility(GONE);
             return;
@@ -41,7 +43,8 @@ final class InlineButtons extends LinearLayout {
         if(previous.equals(signature))return;
         previous=signature;
         removeAllViews();
-        int maxColumns=Math.max(1,width/ui.dp(52));
+        float fontScale=getResources().getConfiguration().fontScale;
+        int maxColumns=Math.max(1,width/ui.dp(Math.round(52*Math.max(1f,fontScale))));
         for(int i=0;i<keyboard.length();i++){
             JSONArray line=keyboard.optJSONArray(i);
             if(line==null)continue;
@@ -70,6 +73,13 @@ final class InlineButtons extends LinearLayout {
                 strip.addView(button,cell);
             }
         }
+    }
+
+    void resize(int width){
+        if(this.width==width)return;
+        this.width=width;
+        previous="";
+        if(current!=null)bind(message,current);
     }
 
     private static boolean supported(JSONObject entry){

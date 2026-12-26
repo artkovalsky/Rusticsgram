@@ -22,7 +22,7 @@ final class Conversation {
     private final Ui.Rows rows;
     private final MessageSelection selection;
     private final TextView title, status, reply;
-    private final Button older, latest, mediaOnlyButton;
+    private final Button older, newer, unread, latest, mediaOnlyButton;
     private JSONObject mediaOnly;
     private boolean allowPoll, allowPhoto, allowVideo;
     private final ImageButton action;
@@ -42,6 +42,7 @@ final class Conversation {
     private final HashSet<Long> adViews = new HashSet<>();
     private boolean typing, detached, protectedContent;
     private long typedAt, generation, replyId, token, reactionToken, deleteToken, actionToken;
+    private long topic, historyPage, lastUnreadPage=-1;
     private String pending, subtitle, keyHash="";
     private int timer;
     private long editId;
@@ -122,6 +123,8 @@ final class Conversation {
         older=ui.button("Предыдущие сообщения",false,()->host.cmd("older"));
         older.setVisibility(View.GONE);
         list.addHeaderView(older,null,false);
+        newer=ui.button("Читать дальше",false,()->navigate("newer"));
+        newer.setVisibility(View.GONE);
         rows=ui.new Rows(true,this::scheduleRead);
         rows.chatId=id;
         LinearLayout footer=ui.col();
@@ -155,18 +158,32 @@ final class Conversation {
         });
         list.setOnScrollListener(new AbsListView.OnScrollListener(){
             public void onScrollStateChanged(AbsListView v,int state){
-                if(host.showsConversation(Conversation.this))StickerThumb.scrolling(state!=SCROLL_STATE_IDLE);
+                if(host.showsConversation(Conversation.this))MotionSettings.scrolling(state!=SCROLL_STATE_IDLE);
                 if(state==SCROLL_STATE_IDLE)scheduleRead();
             }
             public void onScroll(AbsListView v,int first,int count,int total){scheduleRead();}
         });
         ui.flex(page,list);
-        latest=ui.button("К новым сообщениям",false,()->host.cmd("latest"));
+        LinearLayout navigation=ui.row();
+        unread=ui.button("К непрочитанным",false,()->navigate("unread"));
+        ui.pad(unread,4,8);
+        unread.setVisibility(View.GONE);
+        latest=ui.button("К новым сообщениям",false,()->{
+            if(host.showsConversation(this))host.cmd("latest");
+        });
+        latest.setMinWidth(ui.dp(48));
+        latest.setMinimumWidth(ui.dp(48));
+        ui.pad(latest,8,8);
         latest.setVisibility(View.GONE);
         page.addView(footer,FILL,WRAP);
-        footer.addView(latest,FILL,WRAP);
+        ui.flex(navigation,unread);
+        navigation.addView(latest,WRAP,WRAP);
+        navigation.setGravity(Gravity.CENTER);
+        footer.addView(navigation,FILL,WRAP);
         reply=ui.text("",14,ui.accent,false);
-        ui.line(reply);ui.pad(reply,16,12);
+        reply.setMaxLines(2);
+        reply.setEllipsize(TextUtils.TruncateAt.END);
+        ui.pad(reply,16,12);
         reply.setContentDescription("Отменить ответ");
         reply.setVisibility(View.GONE);
         reply.setOnClickListener(v->clearReply());
@@ -349,7 +366,7 @@ final class Conversation {
                     editId=item.optLong("id");
                     beforeEdit=new SpannableString(draft.getText());
                     draft.setText(item.optString("text"));restoreCustomEmoji(item);draft.setSelection(draft.length());
-                    reply.setText("Изменение текста · формат задаётся заново     ×");
+                    reply.setText("×  Изменение текста · формат задаётся заново");
                     reply.setVisibility(View.VISIBLE);draft.requestFocus();break;
             }
         }));
@@ -440,7 +457,7 @@ final class Conversation {
         AlertDialog.Builder list=new AlertDialog.Builder(host).setTitle("Кто отреагировал")
                 .setAdapter(Reactions.rows(host,types,names),null).setNegativeButton("Закрыть",null);
         if(!next.isEmpty())list.setPositiveButton("Ещё",(dialog,choice)->reactionPeople(message,next));
-        list.show();
+        Reactions.showList(list);
     }
 
     private void forwardChoices(JSONObject e){
@@ -484,7 +501,7 @@ final class Conversation {
     private void quote(JSONObject item){
         clearReply();
         replyId=item.optLong("id");
-        reply.setText("Ответ  ·  "+(item.optBoolean("spoiler")?"Скрытый текст":item.optString("text"))+"     ×");
+        reply.setText("×  Ответ  ·  "+(item.optBoolean("spoiler")?"Скрытый текст":item.optString("text")));
         reply.setVisibility(View.VISIBLE);
         draft.requestFocus();
     }
@@ -578,9 +595,10 @@ final class Conversation {
         botKeyboard.setVisibility(visible?View.VISIBLE:View.GONE);
         botToggle.setVisibility(available?View.VISIBLE:View.GONE);
         botToggle.setContentDescription(visible?"Переключиться на клавиатуру Android":"Показать кнопки бота");
-        formatButton.setVisibility(available && host.getResources().getConfiguration().screenWidthDp<400?View.GONE:View.VISIBLE);
+        int width=host.getResources().getDisplayMetrics().widthPixels;
+        formatButton.setVisibility(available && width<ui.dp(400)?View.GONE:View.VISIBLE);
         String placeholder=visible?botKeyboard.placeholder():"";
-        draft.setHint(placeholder.isEmpty()?"Сообщение":placeholder);
+        draft.setHint(placeholder.isEmpty()?(width<ui.dp(310)?"Текст":"Сообщение"):placeholder);
     }
     private void typing(boolean active){
         host.main.removeCallbacks(stopTyping);
@@ -698,12 +716,37 @@ final class Conversation {
             "generation",generation,"silent",silent,"sendAt",sendAt);
         afterUpload(sendAt);
     }
+    private void navigate(String command){
+        if(!host.showsConversation(this) || selection.active())return;
+        host.main.removeCallbacks(checkVisible);
+        host.cmd(command,"chat",id,"generation",generation,"topic",topic);
+    }
+
+    private void updateNavigation(JSONObject event,int count){
+        boolean loading=event.optBoolean("loading");
+        boolean more=event.optBoolean("newer");
+        if(more!=(newer.getVisibility()==View.VISIBLE)){
+            newer.setVisibility(more?View.VISIBLE:View.GONE);
+            if(more)list.addFooterView(newer,null,false);
+            else list.removeFooterView(newer);
+        }
+        newer.setEnabled(!loading);
+        unread.setVisibility(count>0?View.VISIBLE:View.GONE);
+        unread.setEnabled(!loading);
+        if(count>0){
+            unread.setText("Непрочитанные · "+(count>999?"999+":count));
+            unread.setContentDescription("К первому непрочитанному сообщению. Осталось "+count);
+        }
+        latest.setText(count>0?"В конец":"К новым сообщениям");
+        latest.setVisibility(detached?View.VISIBLE:View.GONE);
+    }
+
     private void scheduleRead(){
         host.main.removeCallbacks(checkVisible);
         host.main.postDelayed(checkVisible,180);
     }
     private void visible(){
-        if(!list.isShown() || !list.hasWindowFocus())return;
+        if(!host.showsConversation(this) || !list.isShown() || !list.hasWindowFocus())return;
         JSONArray ids=new JSONArray();
         for(int p=Math.max(list.getFirstVisiblePosition(),1);p<=list.getLastVisiblePosition();p++){
             JSONObject row=rows.getItem(p-1);
@@ -715,7 +758,8 @@ final class Conversation {
                     host.cmd("adSeen","id",mid,"chat",id);
             } else if(!row.optBoolean("out") && !row.optBoolean("ephemeral")) ids.put(mid);
         }
-        if(ids.length()>0)host.cmd("seen","chat",id,"ids",ids);
+        host.cmd("seen","chat",id,"generation",generation,"topic",topic,
+                "page",historyPage,"ids",ids);
     }
 
     void render(JSONObject e){
@@ -751,7 +795,15 @@ final class Conversation {
         boolean bottom=rows.getCount()==0 || generation!=e.optLong("generation") ||
                 (!detached && list.getLastVisiblePosition()>=rows.getCount() && start>0);
         long updatedGeneration=e.optLong("generation");
+        topic=e.optLong("topic");
+        historyPage=e.optLong("page");
         long focusId=e.optLong("focus");
+        if(generation!=updatedGeneration){lastUnreadPage=-1;rows.unreadStart=0;}
+        if(focusId>0 && e.optBoolean("unreadFocus")){
+            // Native replays the cached screen on resume. Keep the current reading position.
+            if(lastUnreadPage==historyPage)focusId=0;
+            else {lastUnreadPage=historyPage;rows.unreadStart=focusId;}
+        }
         if(focusId!=0 || generation!=updatedGeneration)rows.focus(focusId,list);
         if(generation!=updatedGeneration){reactionToken++;deleteToken++;scheduled.close();closeSearchPanels();}
         generation=updatedGeneration;
@@ -761,7 +813,7 @@ final class Conversation {
         updateBotKeyboard();
         detached=e.optBoolean("detached");
         older.setVisibility(e.optBoolean("older")&&!e.optBoolean("loading")?View.VISIBLE:View.GONE);
-        latest.setVisibility(detached?View.VISIBLE:View.GONE);
+        updateNavigation(e,chat.optInt("unread"));
         rows.set(e.optJSONArray("items"));
         selection.render(generation,chat);
         int focus=focusId>0?rows.index(focusId):-1;

@@ -2,6 +2,8 @@ package io.rustics.gram;
 
 import android.text.SpannableString;
 import android.text.Spanned;
+import android.text.TextUtils;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.BaseAdapter;
@@ -29,10 +31,26 @@ final class ForumTopics {
         LinearLayout header=ui.row();
         header.addView(ui.icon(R.drawable.ic_back,"Назад",host::back));
         title=ui.text("",18,ui.ink,true);
-        ui.line(title);
+        title.setMinimumHeight(ui.dp(48));
+        title.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        title.setOnClickListener(v->{
+            if(host.showsForum(this))host.profile(Native.obj("id",chat,"title",title.getText().toString()));
+        });
+        boolean compact=host.getResources().getConfiguration().screenWidthDp<=400 ||
+                host.getResources().getConfiguration().fontScale>=1.3f;
+        if(compact){
+            title.setMaxLines(3);
+            title.setEllipsize(TextUtils.TruncateAt.END);
+        }else ui.line(title);
         ui.flex(header,title);
-        header.addView(ui.button("Обновить",false,()->request(true)));
+        TextView refresh=ui.button("Обновить",false,()->request(true));
+        if(!compact)header.addView(refresh);
         page.addView(header);
+        if(compact){
+            LinearLayout.LayoutParams action=new LinearLayout.LayoutParams(Ui.WRAP,Ui.WRAP);
+            action.gravity=Gravity.END;
+            page.addView(refresh,action);
+        }
         status=ui.text("",15,ui.muted,false);
         ui.pad(status,16,12);
         page.addView(status);
@@ -67,7 +85,8 @@ final class ForumTopics {
         list.setAdapter(adapter);
         list.setOnItemClickListener((parent,row,position,id)->{
             if(position<items.length() && host.showsForum(this)){
-                host.cmd("forumOpen","chat",chat,"generation",generation,"id",id);
+                host.cmd("forumOpen","chat",chat,"generation",generation,"id",id,
+                        "openUnread",AppSettings.openUnread(host));
             }
         });
         ui.flex(page,list);
@@ -80,6 +99,7 @@ final class ForumTopics {
     void render(JSONObject event){
         generation=event.optLong("generation");
         title.setText(event.optString("title"));
+        title.setContentDescription("Открыть профиль · "+title.getText());
         items=event.optJSONArray("items");
         if(items==null)items=new JSONArray();
         retry=event.optBoolean("failed");

@@ -173,6 +173,9 @@ impl Engine {
         if self.chat == 0 || id <= 0 {
             return;
         }
+        self.history.seeking_unread = false;
+        self.history.unread_focus = 0;
+        self.history.suppress_seen = false;
         if self.history.rows.contains_key(&id) {
             self.history.page += 1;
             self.history.loading = false;
@@ -185,15 +188,12 @@ impl Engine {
         self.history.loading = true;
         self.chat_search.pending_jump = true;
         self.history.deleted.clear();
-        let mut req = json!({"@type":"getChatHistory","chat_id":self.chat,"from_message_id":id,
-            "offset":-20,"limit":40,"only_local":false,
-            "@extra":["history",self.generation,self.history.page,id,true]});
-        if self.topic_id() != 0 {
-            req["@type"] = json!("getForumTopicHistory");
-            req["forum_topic_id"] = json!(self.topic_id());
-            req.as_object_mut().unwrap().remove("only_local");
-        }
-        self.send(req);
+        self.request_history(
+            id,
+            -20,
+            40,
+            json!(["history", self.generation, self.history.page, id, true]),
+        );
         self.dirty_history = true;
     }
 }
@@ -268,6 +268,31 @@ mod tests {
             assert!(!e.history.loading);
         }
     }
+    #[test]
+    fn search_jump_to_the_latest_page_keeps_live_updates() {
+        let mut e = engine();
+        e.chats.get_mut(&77).unwrap()["last"] = json!(42);
+        e.history.detached = true;
+        e.history.newer = true;
+        e.jump_to_message(41);
+        let extra = e.requests.last().unwrap()["@extra"].clone();
+        e.update(&json!({"@type":"messages","@extra":extra,"messages":[
+            {"id":42,"chat_id":77},{"id":41,"chat_id":77}]}));
+        let page = e
+            .flush()
+            .into_iter()
+            .find(|r| r["event"] == "history")
+            .unwrap();
+        assert_eq!(page["focus"], 41);
+        assert_eq!(page["newer"], false);
+        e.update(
+            &json!({"@type":"updateNewMessage","message":{"id":43,"chat_id":77,
+            "content":{"@type":"messageText","text":{"text":"new"}}}}),
+        );
+        assert!(e.history.rows.contains_key(&43));
+        assert!(!e.history.detached);
+    }
+
     #[test]
     fn jump_loads_context_and_latest_invalidates_pending_page() {
         let mut e = engine();

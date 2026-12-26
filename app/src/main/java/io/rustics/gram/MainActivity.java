@@ -20,7 +20,10 @@ public class MainActivity extends Activity implements Native.Listener {
     private static long attachmentToken;
     private boolean imeVisible;
     Ui ui;
+    final ConnectionDiagnostics diagnostics = new ConnectionDiagnostics(this);
     Native client;
+    private AutoDownload downloads;
+    private MediaCache cache;
     Calls calls;
     Voice voice;
     Media media;
@@ -43,6 +46,7 @@ public class MainActivity extends Activity implements Native.Listener {
     private long roomTopic;
     private Comments comments;
     private Profile profile;
+    private Community community;
     private boolean started, wantStories;
     private boolean openNotificationSettings;
     private long callTarget;
@@ -63,10 +67,22 @@ public class MainActivity extends Activity implements Native.Listener {
 
     @Override protected void attachBaseContext(android.content.Context base) {
         String mode=AppSettings.preferences(base).getString("theme","system");
-        if("light".equals(mode) || "dark".equals(mode)){
+        int scale=AppSettings.interfaceScale(base);
+        if("light".equals(mode) || "dark".equals(mode) || scale!=100){
             android.content.res.Configuration config=new android.content.res.Configuration();
-            config.uiMode="dark".equals(mode) ? android.content.res.Configuration.UI_MODE_NIGHT_YES
-                    : android.content.res.Configuration.UI_MODE_NIGHT_NO;
+            config.fontScale=0;
+            if("light".equals(mode) || "dark".equals(mode)){
+                config.uiMode="dark".equals(mode) ? android.content.res.Configuration.UI_MODE_NIGHT_YES
+                        : android.content.res.Configuration.UI_MODE_NIGHT_NO;
+            }
+            if(scale!=100){
+                android.content.res.Configuration system=base.getResources().getConfiguration();
+                float width=system.screenWidthDp;
+                float factor=scale/100f;
+                // Keep controls usable on narrow screens.
+                if(width>0)factor=Math.min(factor,Math.max(1f,width/260f));
+                config.densityDpi=Math.max(1,Math.round(base.getResources().getDisplayMetrics().densityDpi*factor));
+            }
             applyOverrideConfiguration(config);
         }
         super.attachBaseContext(base);
@@ -77,6 +93,8 @@ public class MainActivity extends Activity implements Native.Listener {
         openNotificationSettings=getIntent().hasCategory("android.intent.category.NOTIFICATION_PREFERENCES");
         ui = new Ui(this);
         client = Native.get(this);
+        downloads = new AutoDownload(this);
+        cache = new MediaCache(this,downloads);
         attachments = new Attachments(this);
         media = new Media(this,this::notice);
         voice = new Voice(this);
@@ -127,8 +145,9 @@ public class MainActivity extends Activity implements Native.Listener {
         super.onStart();
         started=true;
         Portrait.scrolling(false);
-        StickerThumb.scrolling(false);
+        MotionSettings.scrolling(false);
         connect();
+        downloads.start();
         calls.background(false);
         calls.resumeIncoming();
         if(calls.active())MusicService.pauseForOtherAudio();
@@ -139,6 +158,10 @@ public class MainActivity extends Activity implements Native.Listener {
         if(Delivery.direct(this))Delivery.start(this);
     }
     @Override protected void onStop(){
+        cache.close();
+        downloads.stop();
+        closeCommunity();
+        diagnostics.close();
         if(recipients!=null)recipients.dismiss();
         if(globalSearch!=null){globalSearch.close();globalSearch=null;}
         started=false;
@@ -147,7 +170,7 @@ public class MainActivity extends Activity implements Native.Listener {
         closeComments();
         closeProfile();
         Portrait.scrolling(true);
-        StickerThumb.scrolling(true);
+        MotionSettings.scrolling(true);
         calls.background(true);
         attachments.pause();
         pauseMedia();
@@ -221,6 +244,8 @@ public class MainActivity extends Activity implements Native.Listener {
     }
 
     private void reset(String name,boolean secure){
+        closeCommunity();
+        diagnostics.close();
         if(musicBar!=null){musicBar.close();musicBar=null;}
         cardPicker.reset();
         if(recipients!=null)recipients.dismiss();
@@ -245,7 +270,7 @@ public class MainActivity extends Activity implements Native.Listener {
         empty=null;
         more=null;
         root.removeAllViews();
-        StickerThumb.scrolling(!started);
+        MotionSettings.scrolling(!started);
         screen=name;
         page=ui.col();
         page.setGravity(Gravity.TOP);
@@ -314,6 +339,7 @@ public class MainActivity extends Activity implements Native.Listener {
     private void auth(JSONObject e){
         String stage=e.optString("stage");
         if(stage.equals("Ready")){
+            downloads.refresh();
             if(!screen.equals("list") && conversation==null) inbox();
             showSettingsIfRequested();
             return;
@@ -372,10 +398,18 @@ public class MainActivity extends Activity implements Native.Listener {
         if(!stage.equals("WaitPhoneNumber"))form.addView(ui.button("Другой номер",false,
                 ()->switchTo(client.slot(),false)),FILL,WRAP);
         form.addView(ui.button("Настроить MTProto-прокси",false,this::proxy),FILL,WRAP);
+        form.addView(ui.button("Диагностика подключения",false,diagnostics::show),FILL,WRAP);
         form.addView(ui.button("Выбрать аккаунт",false,this::accounts),FILL,WRAP);
     }
 
+    void showCache(){
+        if(started && screen.equals("list"))cache.show();
+    }
+
     private void switchTo(int selected,boolean logout){
+        cache.close();
+        downloads.account(0);
+        if(logout)AutoDownload.clear(this,client.slot());
         calls.stop();
         pauseMedia();
         hideKeyboard();
@@ -385,6 +419,7 @@ public class MainActivity extends Activity implements Native.Listener {
         client.change(selected,logout);
     }
     private void accounts(){
+        int menuSlot=client.slot(),menuEpoch=client.epoch();
         ArrayList<String> entries=new ArrayList<>();
         for(int i=1;i<=3;i++)entries.add((i==client.slot()?"✓  ":"     ")+"Аккаунт "+i+
                 (i==client.slot()&&!currentName.isEmpty()?" · "+currentName:""));
@@ -393,6 +428,7 @@ public class MainActivity extends Activity implements Native.Listener {
             entries.add("Мой профиль");
             entries.add("Папки");
             entries.add("Фильтр чатов");
+            entries.add("Новая группа или канал");
             entries.add("Выйти из аккаунта");
         }
         new AlertDialog.Builder(this).setTitle("Rusticsgram").setItems(entries.toArray(new String[0]),(d,i)->{
@@ -402,6 +438,12 @@ public class MainActivity extends Activity implements Native.Listener {
             else if(i==4)profile(obj("id",0,"title",currentName.isEmpty()?"Мой профиль":currentName));
             else if(i==5)manageFolders();
             else if(i==6)chooseChatFilter();
+            else if(i==7){
+                if(screen.equals("list") && connectionScope(menuSlot,menuEpoch)){
+                    closeCommunity();
+                    community=new Community(this,0);
+                }
+            }
             else new AlertDialog.Builder(this).setTitle("Выйти из аккаунта?")
                 .setMessage("Секретные чаты этого аккаунта на устройстве будут потеряны.")
                 .setNegativeButton("Отмена",null).setPositiveButton("Выйти",(dd,w)->switchTo(client.slot(),true)).show();
@@ -431,6 +473,21 @@ public class MainActivity extends Activity implements Native.Listener {
         if(profile!=null){
             profile.close();
             profile=null;
+        }
+    }
+
+    void manageCommunity(Profile source,long chat){
+        if(!started || profile!=source || chat==0 ||
+                ((conversation==null || conversation.id!=chat) && (forum==null || forum.chat!=chat)))return;
+        closeProfile();
+        closeCommunity();
+        community=new Community(this,chat);
+    }
+
+    private void closeCommunity(){
+        if(community!=null){
+            community.close();
+            community=null;
         }
     }
     private String pendingProvider;
@@ -477,19 +534,10 @@ public class MainActivity extends Activity implements Native.Listener {
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},96);
         }else client.delivery(provider);
     }
-    void proxy(){
-        LinearLayout form=ui.col();
-        ui.pad(form,22,10);
-        EditText host=ui.field("Сервер",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI,255);
-        EditText port=ui.field("Порт",InputType.TYPE_CLASS_NUMBER,5);
-        EditText secret=ui.field("Секрет",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD,512);
-        for(EditText v:new EditText[]{host,port,secret}){form.addView(v,FILL,WRAP);ui.gap(form,8);}
-        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("MTProto-прокси").setView(form)
-            .setPositiveButton("Включить",(d,i)->cmd("proxy","host",host.getText().toString(),"port",port.getText().toString(),"secret",secret.getText().toString()))
-            .setNeutralButton("Отключить",(d,i)->cmd("noProxy")).setNegativeButton("Отмена",null).create();
-        if(dialog.getWindow()!=null)dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
-        dialog.show();
+    boolean connectionScope(int slot,int epoch){
+        return started && !isFinishing() && client!=null && client.currentConnection(slot,epoch);
     }
+    void proxy(){diagnostics.editProxy();}
     private void inbox(){
         reset("list",false);
         LinearLayout bar=ui.row();
@@ -612,7 +660,7 @@ public class MainActivity extends Activity implements Native.Listener {
             firstChat=chatList.getFirstVisiblePosition();
             firstOffset=chatList.getChildCount()>0?chatList.getChildAt(0).getTop():0;
             hideKeyboard();
-            cmd("open","id",rows.getItemId(i));
+            cmd("open","id",rows.getItemId(i),"openUnread",AppSettings.openUnread(this));
         });
         chatList.setOnItemLongClickListener((l,v,i,id)->{
             if(i<0 || i>=rows.getCount())return false;
@@ -874,8 +922,11 @@ public class MainActivity extends Activity implements Native.Listener {
     }
     @Override public void onEvent(JSONObject e){
         if(!started || isFinishing())return;
-        if("failure".equals(e.optString("event")) || ("auth".equals(e.optString("event")) &&
+        if("failure".equals(e.optString("event")) || "initFailed".equals(e.optString("event")) ||
+                ("auth".equals(e.optString("event")) &&
                 !"Ready".equals(e.optString("stage")))){
+            cache.close();
+            downloads.account(0);
             if(calls.active())calls.stop();
             voice.cancel();
         }
@@ -894,8 +945,15 @@ public class MainActivity extends Activity implements Native.Listener {
                 updateStatus();break;
             case "error": endDownload();notice(e.optString("text"));break;
             case "notice":notice(e.optString("text"));break;
-            case "me":currentName=e.optString("name");break;
+            case "me":
+                currentName=e.optString("name");
+                downloads.account(e.optLong("id"));
+                cache.refreshProfiles();
+                break;
+            case "cache":case "cacheError":cache.render(e);break;
             case "proxy":Toast.makeText(this,e.optBoolean("active")?"Прокси включён":"Прокси отключён",Toast.LENGTH_SHORT).show();break;
+            case "proxyError":notice(ConnectionDiagnostics.reason(e.optString("reason")));break;
+            case "connectionDiagnostics":diagnostics.event(e);break;
             case "chats":list(e);break;
             case "globalSearch":if(globalSearch!=null)globalSearch.render(e);break;
             case "forum":
@@ -929,6 +987,9 @@ public class MainActivity extends Activity implements Native.Listener {
                 break;
             case "profile":
                 if(profile!=null)profile.update(e);
+                break;
+            case "community":
+                if(community!=null)community.event(e);
                 break;
             case "commentThread":case "commentError":case "commentSent":case "commentPageError":
                 if(comments!=null)comments.event(e);
