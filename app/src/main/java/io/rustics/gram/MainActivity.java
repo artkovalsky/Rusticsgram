@@ -20,6 +20,7 @@ public class MainActivity extends Activity implements Native.Listener {
     private static long attachmentToken;
     private boolean imeVisible;
     Ui ui;
+    final ConnectionDiagnostics diagnostics = new ConnectionDiagnostics(this);
     Native client;
     Calls calls;
     Voice voice;
@@ -43,6 +44,7 @@ public class MainActivity extends Activity implements Native.Listener {
     private long roomTopic;
     private Comments comments;
     private Profile profile;
+    private Community community;
     private boolean started, wantStories;
     private boolean openNotificationSettings;
     private long callTarget;
@@ -139,6 +141,8 @@ public class MainActivity extends Activity implements Native.Listener {
         if(Delivery.direct(this))Delivery.start(this);
     }
     @Override protected void onStop(){
+        closeCommunity();
+        diagnostics.close();
         if(recipients!=null)recipients.dismiss();
         if(globalSearch!=null){globalSearch.close();globalSearch=null;}
         started=false;
@@ -221,6 +225,8 @@ public class MainActivity extends Activity implements Native.Listener {
     }
 
     private void reset(String name,boolean secure){
+        closeCommunity();
+        diagnostics.close();
         if(musicBar!=null){musicBar.close();musicBar=null;}
         cardPicker.reset();
         if(recipients!=null)recipients.dismiss();
@@ -372,6 +378,7 @@ public class MainActivity extends Activity implements Native.Listener {
         if(!stage.equals("WaitPhoneNumber"))form.addView(ui.button("Другой номер",false,
                 ()->switchTo(client.slot(),false)),FILL,WRAP);
         form.addView(ui.button("Настроить MTProto-прокси",false,this::proxy),FILL,WRAP);
+        form.addView(ui.button("Диагностика подключения",false,diagnostics::show),FILL,WRAP);
         form.addView(ui.button("Выбрать аккаунт",false,this::accounts),FILL,WRAP);
     }
 
@@ -385,6 +392,7 @@ public class MainActivity extends Activity implements Native.Listener {
         client.change(selected,logout);
     }
     private void accounts(){
+        int menuSlot=client.slot(),menuEpoch=client.epoch();
         ArrayList<String> entries=new ArrayList<>();
         for(int i=1;i<=3;i++)entries.add((i==client.slot()?"✓  ":"     ")+"Аккаунт "+i+
                 (i==client.slot()&&!currentName.isEmpty()?" · "+currentName:""));
@@ -393,6 +401,7 @@ public class MainActivity extends Activity implements Native.Listener {
             entries.add("Мой профиль");
             entries.add("Папки");
             entries.add("Фильтр чатов");
+            entries.add("Новая группа или канал");
             entries.add("Выйти из аккаунта");
         }
         new AlertDialog.Builder(this).setTitle("Rusticsgram").setItems(entries.toArray(new String[0]),(d,i)->{
@@ -402,6 +411,12 @@ public class MainActivity extends Activity implements Native.Listener {
             else if(i==4)profile(obj("id",0,"title",currentName.isEmpty()?"Мой профиль":currentName));
             else if(i==5)manageFolders();
             else if(i==6)chooseChatFilter();
+            else if(i==7){
+                if(screen.equals("list") && connectionScope(menuSlot,menuEpoch)){
+                    closeCommunity();
+                    community=new Community(this,0);
+                }
+            }
             else new AlertDialog.Builder(this).setTitle("Выйти из аккаунта?")
                 .setMessage("Секретные чаты этого аккаунта на устройстве будут потеряны.")
                 .setNegativeButton("Отмена",null).setPositiveButton("Выйти",(dd,w)->switchTo(client.slot(),true)).show();
@@ -431,6 +446,21 @@ public class MainActivity extends Activity implements Native.Listener {
         if(profile!=null){
             profile.close();
             profile=null;
+        }
+    }
+
+    void manageCommunity(Profile source,long chat){
+        if(!started || profile!=source || chat==0 ||
+                ((conversation==null || conversation.id!=chat) && (forum==null || forum.chat!=chat)))return;
+        closeProfile();
+        closeCommunity();
+        community=new Community(this,chat);
+    }
+
+    private void closeCommunity(){
+        if(community!=null){
+            community.close();
+            community=null;
         }
     }
     private String pendingProvider;
@@ -477,19 +507,10 @@ public class MainActivity extends Activity implements Native.Listener {
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},96);
         }else client.delivery(provider);
     }
-    void proxy(){
-        LinearLayout form=ui.col();
-        ui.pad(form,22,10);
-        EditText host=ui.field("Сервер",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI,255);
-        EditText port=ui.field("Порт",InputType.TYPE_CLASS_NUMBER,5);
-        EditText secret=ui.field("Секрет",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD,512);
-        for(EditText v:new EditText[]{host,port,secret}){form.addView(v,FILL,WRAP);ui.gap(form,8);}
-        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("MTProto-прокси").setView(form)
-            .setPositiveButton("Включить",(d,i)->cmd("proxy","host",host.getText().toString(),"port",port.getText().toString(),"secret",secret.getText().toString()))
-            .setNeutralButton("Отключить",(d,i)->cmd("noProxy")).setNegativeButton("Отмена",null).create();
-        if(dialog.getWindow()!=null)dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
-        dialog.show();
+    boolean connectionScope(int slot,int epoch){
+        return started && !isFinishing() && client!=null && client.currentConnection(slot,epoch);
     }
+    void proxy(){diagnostics.editProxy();}
     private void inbox(){
         reset("list",false);
         LinearLayout bar=ui.row();
@@ -896,6 +917,8 @@ public class MainActivity extends Activity implements Native.Listener {
             case "notice":notice(e.optString("text"));break;
             case "me":currentName=e.optString("name");break;
             case "proxy":Toast.makeText(this,e.optBoolean("active")?"Прокси включён":"Прокси отключён",Toast.LENGTH_SHORT).show();break;
+            case "proxyError":notice(ConnectionDiagnostics.reason(e.optString("reason")));break;
+            case "connectionDiagnostics":diagnostics.event(e);break;
             case "chats":list(e);break;
             case "globalSearch":if(globalSearch!=null)globalSearch.render(e);break;
             case "forum":
@@ -929,6 +952,9 @@ public class MainActivity extends Activity implements Native.Listener {
                 break;
             case "profile":
                 if(profile!=null)profile.update(e);
+                break;
+            case "community":
+                if(community!=null)community.event(e);
                 break;
             case "commentThread":case "commentError":case "commentSent":case "commentPageError":
                 if(comments!=null)comments.event(e);

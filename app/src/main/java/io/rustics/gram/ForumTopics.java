@@ -29,6 +29,11 @@ final class ForumTopics {
         LinearLayout header=ui.row();
         header.addView(ui.icon(R.drawable.ic_back,"Назад",host::back));
         title=ui.text("",18,ui.ink,true);
+        title.setMinimumHeight(ui.dp(48));
+        title.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        title.setOnClickListener(v->{
+            if(host.showsForum(this))host.profile(Native.obj("id",chat,"title",title.getText().toString()));
+        });
         ui.line(title);
         ui.flex(header,title);
         header.addView(ui.button("Обновить",false,()->request(true)));
@@ -80,6 +85,7 @@ final class ForumTopics {
     void render(JSONObject event){
         generation=event.optLong("generation");
         title.setText(event.optString("title"));
+        title.setContentDescription("Открыть профиль · "+title.getText());
         items=event.optJSONArray("items");
         if(items==null)items=new JSONArray();
         retry=event.optBoolean("failed");

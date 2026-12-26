@@ -54,6 +54,10 @@ final class AppSettings {
         section("Сообщения");
         toggle("Обрабатывать Markdown","markdown");
         section("Подключение");
+        row("Диагностика подключения","Состояние TDLib, прокси и задержка",()->{
+            dialog.dismiss();
+            host.diagnostics.show();
+        });
         if(signedIn)row("Уведомления и звонки","Способ доставки и разрешения Android",()->{
             dialog.dismiss();
             host.toggleAlerts();

@@ -2,6 +2,8 @@ package io.rustics.gram;
 
 import android.app.AlertDialog;
 import android.view.Gravity;
+import android.view.View;
+import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -13,6 +15,7 @@ final class Profile {
     private final TextView name, username, status, description;
     private final Portrait photo;
     private final AlertDialog dialog;
+    private final Button manage;
 
     Profile(MainActivity host, JSONObject model) {
         Ui ui=host.ui;
@@ -31,6 +34,12 @@ final class Profile {
         ui.pad(name,0,8);
         ui.pad(description,0,8);
         body.addView(name); body.addView(username); body.addView(status); body.addView(description);
+        int slot=host.client.slot(),epoch=host.client.epoch();
+        manage=ui.button("",false,()->{
+            if(canManage() && host.connectionScope(slot,epoch))host.manageCommunity(this,chat);
+        });
+        manage.setVisibility(View.GONE);
+        body.addView(manage,Ui.FILL,Ui.WRAP);
         ScrollView scroll=new ScrollView(host);
         scroll.addView(body);
         dialog=new AlertDialog.Builder(host).setTitle("Профиль").setView(scroll).setPositiveButton("Закрыть",null).create();
@@ -43,6 +52,10 @@ final class Profile {
 
     void close(){dialog.dismiss();}
 
+    private boolean canManage(){
+        return dialog.isShowing() && manage.getVisibility()==View.VISIBLE;
+    }
+
     void update(JSONObject event) {
         if(!dialog.isShowing() || event.optLong("chat")!=chat || event.optLong("token")!=token)return;
         if(event.has("name") && !event.optString("name").isEmpty())name.setText(event.optString("name"));
@@ -53,5 +66,10 @@ final class Profile {
         }
         if(event.has("status"))status.setText(event.optString("status"));
         if(event.has("description"))description.setText(event.optString("description"));
+        if(event.has("manage")){
+            boolean available=chat!=0 && event.optBoolean("manage");
+            manage.setText(available?"Управление":"");
+            manage.setVisibility(available?View.VISIBLE:View.GONE);
+        }
     }
 }

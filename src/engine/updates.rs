@@ -235,9 +235,20 @@ impl Engine {
         self.error(&clip(msg, 180));
     }
     fn handle_response(&mut self, u: &V) {
+        if self.diagnostics_response(u) {
+            return;
+        }
         let extra = &u["@extra"];
         let tag = s(&extra[0]);
+        if matches!(tag, "proxy" | "noProxy") && ty(u) == "error" {
+            self.diagnostics_proxy_error(u);
+            return;
+        }
         let key = n(&extra[1]);
+        if tag == "community" {
+            self.community_response(u);
+            return;
+        }
         if tag == "album" {
             self.album_response(u);
             return;
@@ -950,9 +961,11 @@ impl Engine {
                 self.events.push(json!({"event":"alert","group":n(&u["notification_group_id"]),
                     "count":n(&u["total_count"]),"added":added,"silent":!audible||n(&u["notification_sound_id"])==0}));
             }
-            "updateConnectionState" => self
-                .events
-                .push(json!({"event":"connection","state":ty(&u["state"])})),
+            "updateConnectionState" => {
+                self.diagnostics_connection(ty(&u["state"]));
+                self.events
+                    .push(json!({"event":"connection","state":ty(&u["state"])}));
+            }
             "updateUser" => {
                 let user = &u["user"];
                 if self.users.len() >= 1024 {
@@ -1066,7 +1079,11 @@ impl Engine {
                 }
             }
             "updateForumTopic" | "updateForumTopicInfo" => self.update_forum(u),
-            "updateSupergroup" => self.update_forum_member(&u["supergroup"]),
+            "updateSupergroup" => {
+                self.community_role_update(&u["supergroup"]);
+                self.update_forum_member(&u["supergroup"]);
+            }
+            "updateBasicGroup" => self.community_role_update(&u["basic_group"]),
             "updateChatAction"
                 if self.chat == id
                     && !self.checking_forum

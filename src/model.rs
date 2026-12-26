@@ -285,6 +285,7 @@ pub fn chat(c: &V) -> V {
         "outbox": n(&c["last_read_outbox_message_id"]),
         "id": n(&c["id"]), "title": clip(s(&c["title"]), 128),
         "user": n(&t["user_id"]), "secret": n(&t["secret_chat_id"]), "supergroup": n(&t["supergroup_id"]),
+        "basicGroup": n(&t["basic_group_id"]),
         "timer": n(&c["message_auto_delete_time"]),
         "protected": c["has_protected_content"] == true,
         "replyMarkupMessage": n(&c["reply_markup_message_id"]),
