@@ -535,6 +535,8 @@ fn add(e: &mut Engine, id: i64, order: i64) {
 }
 mod auto_download;
 mod cache;
+mod proxy_list;
+mod sign_in;
 
 fn active() -> Engine {
     let mut e = Engine::new(&json!({"dir":"account-1","api":42,"hash":"private","key":"key"}));

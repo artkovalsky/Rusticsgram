@@ -252,7 +252,7 @@ impl Engine {
             self.events.push(json!({"event":"cleanup","path":path}));
         }
     }
-    fn td_error(&mut self, u: &V, tag: &str) {
+    pub(super) fn td_error(&mut self, u: &V, tag: &str) {
         if tag == "quiet" {
             return;
         }
@@ -280,6 +280,7 @@ impl Engine {
             "USERNAME_INVALID" | "USERNAME_NOT_OCCUPIED" => "Такое имя не найдено",
             _ if n(&u["code"]) == 429 => "Слишком много попыток. Попробуйте позже",
             _ if tag == "download" => "Не удалось загрузить файл",
+            _ if tag == "login" => "Не удалось войти. Проверьте данные и подключение",
             _ => s(&u["message"]),
         };
         self.error(&clip(msg, 180));
@@ -290,11 +291,29 @@ impl Engine {
         }
         let extra = &u["@extra"];
         let tag = s(&extra[0]);
+        if tag == "savedProxies" {
+            self.proxies_response(u);
+            return;
+        }
+        if tag == "signIn" {
+            self.sign_in_result(u);
+            return;
+        }
         if matches!(tag, "proxy" | "noProxy") && ty(u) == "error" {
             self.diagnostics_proxy_error(u);
             return;
         }
         let key = n(&extra[1]);
+        if tag == "sent"
+            && !extra[2].is_null()
+            && (!self.foreground
+                || self.auth != "Ready"
+                || key != self.chat
+                || extra[2] != self.generation
+                || n(&extra[3]) != self.topic_id())
+        {
+            return;
+        }
         if matches!(ty(u), "file" | "error") {
             if let Some(index) = self
                 .file_consumers
@@ -306,6 +325,10 @@ impl Engine {
                 // Cancellation already completed this request on the UI.
                 return;
             }
+        }
+        if tag == "stickerCatalog" {
+            self.sticker_catalog_response(u);
+            return;
         }
         if tag == "me" && self.auth != "Ready" {
             return;
@@ -441,7 +464,17 @@ impl Engine {
             self.profile_response(u);
             return;
         }
-        if matches!(tag, "forumCheck" | "forumPage" | "forumCount") {
+        if matches!(
+            tag,
+            "forumCheck"
+                | "forumPage"
+                | "forumCount"
+                | "forumAccess"
+                | "forumManage"
+                | "forumGeneral"
+                | "forumRole"
+                | "forumIcons"
+        ) {
             self.forum_response(u);
             return;
         }
@@ -1072,7 +1105,9 @@ impl Engine {
                     "count":n(&u["total_count"]),"added":added,"silent":!audible||n(&u["notification_sound_id"])==0}));
             }
             "updateConnectionState" => {
+                self.forum_connection(ty(&u["state"]));
                 self.diagnostics_connection(ty(&u["state"]));
+                self.sticker_catalog_connection(ty(&u["state"]));
                 self.events
                     .push(json!({"event":"connection","state":ty(&u["state"])}));
             }
@@ -1123,6 +1158,7 @@ impl Engine {
             | "updateChatPermissions" => {
                 if kind == "updateChatPermissions" {
                     self.recipients.update_permissions(id, &u["permissions"]);
+                    self.update_forum_permissions(id, &u["permissions"]);
                 }
                 if let Some(c) = self.chats.get_mut(&id) {
                     match kind {

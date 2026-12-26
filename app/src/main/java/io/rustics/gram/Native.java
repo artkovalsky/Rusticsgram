@@ -265,7 +265,9 @@ final class Native {
             }
             if (!"Ready".equals(e.optString("stage"))) screen = profile = null;
         }
-        if (type.equals("me")) profile = e;
+        if (type.equals("me")) {
+            profile=e;
+        }
         if (type.equals("connection")) {
             connection=e;
             if("preview".equals(BuildConfig.BUILD_TYPE) && Push.active(app)){
@@ -309,6 +311,7 @@ final class Native {
     private void run() {
         boolean active = false, coldStart = true;
         int generation = 0, account = 0;
+        Vault vault = null;
         for (;;) {
             try {
                 JSONObject input = active ? queue.poll() : queue.take();
@@ -321,7 +324,8 @@ final class Native {
                     }
                     account=input.getInt("slot");
                     boolean background=input.optBoolean("background");
-                    input = new Vault(app, prefs).account(account);
+                    vault = new Vault(app, prefs);
+                    input = vault.account(account);
                     input.put("background",background);
                     input.put("alerts",alertsEnabled());
                     input.put("pending",UploadFile.recover(app,account,coldStart));
@@ -346,12 +350,25 @@ final class Native {
                     }
                 }
                 if (!active) continue;
+                if(input!=null && "qrLogin".equals(input.optString("cmd"))){
+                    try{input.put("other",vault.otherUsers(account));}
+                    catch(Exception unavailable){
+                        final int current=generation;
+                        main.post(()->deliver(obj("event","error","text",
+                                "Для входа по QR-коду сначала откройте остальные профили и дождитесь их загрузки. Также можно войти по номеру."),current));
+                        continue;
+                    }
+                }
                 String response = step(input == null ? null : input.toString(), input == null ? 30000 : 0);
                 if (response == null) continue;
                 JSONArray events = new JSONArray(response);
                 final int current = generation;
                 for (int i = 0; i < events.length(); i++) {
                     JSONObject e = events.getJSONObject(i);
+                    if("me".equals(e.optString("event")) || "auth".equals(e.optString("event"))){
+                        try{vault.rememberIdentity(account,e);}
+                        catch(Exception unavailable){prefs.edit().remove("qr.user."+account).apply();}
+                    }
                     if ("auth".equals(e.optString("event")) && "Closed".equals(e.optString("stage"))) active = false;
                     if ("cleanup".equals(e.optString("event"))) UploadFile.cleanup(app,new File(e.optString("path")));
                     else if ("retryUpload".equals(e.optString("event"))) returnUpload(e,current,account);

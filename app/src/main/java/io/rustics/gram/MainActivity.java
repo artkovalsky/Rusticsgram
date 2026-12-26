@@ -34,6 +34,7 @@ public class MainActivity extends Activity implements Native.Listener {
     private LinearLayout page;
     private MusicBar musicBar;
     private String screen = "", status = "", currentName = "";
+    private SignIn signIn;
     private TextView error, connection, empty;
     private Button more;
     private EditText search;
@@ -158,6 +159,7 @@ public class MainActivity extends Activity implements Native.Listener {
         if(Delivery.direct(this))Delivery.start(this);
     }
     @Override protected void onStop(){
+        if(signIn!=null)signIn.close();
         cache.close();
         downloads.stop();
         closeCommunity();
@@ -244,6 +246,7 @@ public class MainActivity extends Activity implements Native.Listener {
     }
 
     private void reset(String name,boolean secure){
+        if(signIn!=null){signIn.close();signIn=null;}
         closeCommunity();
         diagnostics.close();
         if(musicBar!=null){musicBar.close();musicBar=null;}
@@ -328,13 +331,15 @@ public class MainActivity extends Activity implements Native.Listener {
         ui.gap(form,24);
         return form;
     }
-    private void fields(LinearLayout form,EditText... inputs){
+    void fields(LinearLayout form,EditText... inputs){
         for(EditText v:inputs){form.addView(v,FILL,WRAP);ui.gap(form,12);}
         error=ui.text("",14,ui.warning,false);
         error.setVisibility(View.GONE);
         error.setPadding(0,0,0,ui.dp(12));
         form.addView(error);
     }
+
+    boolean showsSignIn(SignIn pane){return started && signIn==pane && !isFinishing();}
 
     private void auth(JSONObject e){
         String stage=e.optString("stage");
@@ -344,7 +349,18 @@ public class MainActivity extends Activity implements Native.Listener {
             showSettingsIfRequested();
             return;
         }
-        if(screen.equals(stage))return;
+        long revision=e.optLong("revision");
+        if(screen.equals(stage) && (signIn==null || (signIn.revision==revision && signIn.current())))return;
+        if(stage.equals("WaitOtherDeviceConfirmation") || stage.equals("WaitRegistration")){
+            boolean registration=stage.equals("WaitRegistration");
+            LinearLayout panel=form(stage,registration?"Новый аккаунт":"Вход по QR-коду",registration?
+                    "Введите имя и ознакомьтесь с условиями Telegram.":
+                    "На другом устройстве откройте Telegram → Настройки → Устройства → Подключить устройство. Наведите камеру на код. Не показывайте его другим людям.");
+            signIn=new SignIn(this,revision);
+            signIn.alternate(panel,e);
+            loginOptions(panel);
+            return;
+        }
         String title,sub,hint;
         int type=InputType.TYPE_CLASS_TEXT;
         switch(stage){
@@ -370,33 +386,39 @@ public class MainActivity extends Activity implements Native.Listener {
             case "Closing": case "LoggingOut": loading(); return;
             default:
                 LinearLayout unavailable=form(stage,"Нужен другой способ входа",
-                        "Эта сборка поддерживает вход в существующий аккаунт по номеру, коду и паролю. Этот этап пока недоступен.");
+                        "Telegram запросил дополнительный шаг, который пока недоступен в этой сборке.");
                 unavailable.addView(ui.button("Вернуться ко входу",true,()->switchTo(client.slot(),false)),FILL,WRAP);
                 return;
         }
         LinearLayout form=form(stage,title,sub);
+        SignIn prompt=signIn=new SignIn(this,revision);
         EditText input=ui.field(hint,type,256);
         input.setImeOptions(EditorInfo.IME_ACTION_DONE);
         fields(form,input);
         Runnable submit=()->{
+            if(!prompt.current())return;
             String value=input.getText().toString();
             if(value.isEmpty()){notice("Заполните поле");return;}
             error.setVisibility(View.GONE);
             if(stage.equals("WaitPhoneNumber")){
                 String number=phone(value);
                 if(number.isEmpty()){notice("Проверьте номер и код страны");return;}
-                new AlertDialog.Builder(this).setTitle("Номер указан верно?").setMessage(number)
-                    .setPositiveButton("Да, получить код",(d,w)->cmd("auth","value",number))
-                    .setNegativeButton("Изменить",null).show();
-            }else cmd("auth","value",value);
+                prompt.confirmPhone(number);
+            }else cmd("auth","value",value,"revision",revision);
         };
         input.setOnEditorActionListener((v,action,key)->{
             if(action==EditorInfo.IME_ACTION_DONE){submit.run();return true;} return false;
         });
         form.addView(ui.button(stage.equals("WaitPhoneNumber")?"Получить код":"Далее",true,submit),FILL,WRAP);
-        if(stage.equals("WaitCode"))form.addView(ui.button("Запросить код ещё раз",false,()->cmd("resend")),FILL,WRAP);
+        if(stage.equals("WaitPhoneNumber"))form.addView(ui.button("Войти по QR-коду",false,prompt::requestQr),FILL,WRAP);
+        if(stage.equals("WaitCode"))form.addView(ui.button("Запросить код ещё раз",false,()->{
+            if(prompt.current())cmd("resend","revision",revision);
+        }),FILL,WRAP);
         if(!stage.equals("WaitPhoneNumber"))form.addView(ui.button("Другой номер",false,
-                ()->switchTo(client.slot(),false)),FILL,WRAP);
+                ()->{if(prompt.current())switchTo(client.slot(),false);}),FILL,WRAP);
+        loginOptions(form);
+    }
+    private void loginOptions(LinearLayout form){
         form.addView(ui.button("Настроить MTProto-прокси",false,this::proxy),FILL,WRAP);
         form.addView(ui.button("Диагностика подключения",false,diagnostics::show),FILL,WRAP);
         form.addView(ui.button("Выбрать аккаунт",false,this::accounts),FILL,WRAP);
@@ -954,6 +976,7 @@ public class MainActivity extends Activity implements Native.Listener {
             case "proxy":Toast.makeText(this,e.optBoolean("active")?"Прокси включён":"Прокси отключён",Toast.LENGTH_SHORT).show();break;
             case "proxyError":notice(ConnectionDiagnostics.reason(e.optString("reason")));break;
             case "connectionDiagnostics":diagnostics.event(e);break;
+            case "savedProxies":diagnostics.saved.event(e);break;
             case "chats":list(e);break;
             case "globalSearch":if(globalSearch!=null)globalSearch.render(e);break;
             case "forum":
@@ -964,6 +987,8 @@ public class MainActivity extends Activity implements Native.Listener {
                     forum=new ForumTopics(this,page,forumChat);
                 }
                 forum.render(e);break;
+            case "forumManage":
+                if(forum!=null)forum.result(e);break;
             case "history":
                 JSONObject chat=e.optJSONObject("chat");
                 long topic=e.optLong("topic");
@@ -975,7 +1000,7 @@ public class MainActivity extends Activity implements Native.Listener {
                 conversation.render(e);break;
             case "chatSearch":case "sharedMedia":case "selectionResult":case "selectionDeleteChoices":
             case "sent":case "typing":case "stickers":case "copied":case "forwardChoices":case "forwardResult":
-            case "reactionChoices":case "reactionPeople":case "deleteChoices":case "stickerSets":
+            case "reactionChoices":case "reactionPeople":case "deleteChoices":case "stickerSets":case "stickerCatalog":
             case "emojiSets":case "emojiSet":case "scheduledList":case "scheduledCancelResult":case "scheduledMoveResult":
             case "scheduledUploadResult":
                 if(conversation!=null && conversation.id==e.optLong("chat"))conversation.event(e);

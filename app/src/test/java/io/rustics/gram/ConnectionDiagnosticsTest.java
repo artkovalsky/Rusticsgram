@@ -60,9 +60,11 @@ public class ConnectionDiagnosticsTest {
 
     public static class Host extends ScreenTest.OfflineActivity {
         JSONObject lastRequest;
+        JSONObject saved;
         int proxyCommands;
         @Override void cmd(String command,Object... fields) {
             if(command.equals("connectionDiagnostics")) lastRequest=obj(fields);
+            else if(command.equals("savedProxies"))saved=obj(fields);
             else if(command.equals("proxy") || command.equals("noProxy")) proxyCommands++;
             else if(!command.equals("connectionDiagnosticsClose")) super.cmd(command,fields);
         }
@@ -194,6 +196,72 @@ public class ConnectionDiagnosticsTest {
                 assertTrue(((Button)action).getLineCount()>1);
             }
         }
+    }
+
+    private static View dialogRoot(){
+        return ShadowAlertDialog.getLatestAlertDialog().getWindow().getDecorView();
+    }
+
+    private static JSONObject menu(long token,long revision){
+        return obj("event","savedProxies","token",token,"revision",revision,
+                "items",new JSONArray().put(obj("id",4,"server","example.invalid","port",443,
+                        "kind","MTProto","active",false)));
+    }
+
+    @Test @Config(sdk=23) public void savedProxyIsCheckedByIdAndItsRemovalNeedsConfirmation() throws Exception {
+        Host host=start();
+        host.proxy();
+        View saved=find(dialogRoot(),"Сохранённые прокси");
+        assertNotNull(saved);
+        saved.performClick();
+        assertEquals("list",host.saved.optString("action"));
+        long token=host.saved.optLong("token");
+        host.onEvent(menu(token,1));
+        View first=find(dialogRoot(),"MTProto · example.invalid:443");
+        assertNotNull(first);
+        first.performClick();
+        find(dialogRoot(),"Проверить").performClick();
+        assertEquals("ping",host.saved.optString("action"));
+        assertEquals(4,host.saved.optLong("id"));
+        assertFalse(host.saved.has("secret"));
+        assertEquals(0,host.proxyCommands);
+        host.onEvent(menu(token,3).put("id",4).put("ms",125));
+        assertTrue(text(dialogRoot()).contains("125 мс"));
+        find(dialogRoot(),"MTProto · example.invalid:443").performClick();
+        find(dialogRoot(),"Удалить").performClick();
+        AlertDialog confirm=ShadowAlertDialog.getLatestAlertDialog();
+        assertEquals("ping",host.saved.optString("action"));
+        confirm.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        ShadowLooper.idleMainLooper();
+        assertEquals("remove",host.saved.optString("action"));
+        assertTrue(host.saved.optBoolean("confirmed"));
+    }
+
+    @Test public void proxySaveKeepsTheActiveRouteAndStaleRowsCannotActInAnotherProfile(){
+        Host host=start();
+        host.proxy();
+        View root=dialogRoot();
+        ((EditText)find(root,"Сервер")).setText("example.invalid");
+        ((EditText)find(root,"Порт")).setText("443");
+        EditText secret=(EditText)find(root,"Секрет");
+        secret.setText("test");
+        View save=find(root,"Сохранить без включения");
+        assertNotNull(save);
+        save.performClick();
+        ShadowLooper.idleMainLooper();
+        assertEquals(0,secret.length());
+        assertEquals("save",host.saved.optString("action"));
+        assertEquals(0,host.proxyCommands);
+        long token=host.saved.optLong("token");
+        host.onEvent(menu(token+1,1));
+        assertNull(find(dialogRoot(),"MTProto · example.invalid:443"));
+        host.onEvent(menu(token,2));
+        find(dialogRoot(),"MTProto · example.invalid:443").performClick();
+        View enable=find(dialogRoot(),"Включить");
+        ReflectionHelpers.setField(host.client,"slot",host.client.slot()+1);
+        host.saved=null;
+        enable.performClick();
+        assertNull(host.saved);
     }
 
     @Test public void oldProxyAndDiagnosticsDialogsCannotActOnAnotherAccount() {

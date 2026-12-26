@@ -6,6 +6,7 @@ import android.os.Build;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
+import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
@@ -25,8 +26,16 @@ final class Vault {
     private final SecretKey key;
 
     Vault(Context app, SharedPreferences prefs) throws Exception {
+        this(app,prefs,masterKey());
+    }
+
+    Vault(Context app, SharedPreferences prefs, SecretKey key) {
         this.app = app;
         this.prefs = prefs;
+        this.key = key;
+    }
+
+    private static SecretKey masterKey() throws Exception {
         KeyStore store = KeyStore.getInstance("AndroidKeyStore");
         store.load(null);
         if (!store.containsAlias(ALIAS)) {
@@ -36,7 +45,44 @@ final class Vault {
                     .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).setKeySize(256).build());
             gen.generateKey();
         }
-        key = (SecretKey) store.getKey(ALIAS, null);
+        return (SecretKey) store.getKey(ALIAS, null);
+    }
+
+    // Called on the transport thread, with the slot that produced the event.
+    // Closing a client during a profile switch does not sign it out.
+    void rememberIdentity(int slot,JSONObject event) throws Exception {
+        String name="qr.user."+slot;
+        if("me".equals(event.optString("event"))){
+            long id=event.optLong("id");
+            if(id>0 && id<(1L<<53))save(name,Long.toString(id));
+        }else if("auth".equals(event.optString("event"))){
+            String stage=event.optString("stage");
+            if("WaitPhoneNumber".equals(stage) || "LoggingOut".equals(stage)){
+                // Empty means TDLib positively reported an unused slot.
+                prefs.edit().putString(name,"").apply();
+            }else if("Ready".equals(stage) && "".equals(prefs.getString(name,null))){
+                prefs.edit().remove(name).apply();
+            }
+        }
+    }
+
+    JSONArray otherUsers(int slot) throws Exception {
+        JSONArray ids=new JSONArray();
+        for(int other=1;other<=3;other++){
+            if(other==slot)continue;
+            String name="qr.user."+other;
+            if(!prefs.contains(name)){
+                // Older versions created encrypted databases without this index.
+                // Do not request a QR token with an incomplete exclusion list.
+                if(prefs.contains("db."+other))throw new IllegalStateException();
+                continue;
+            }
+            if(prefs.getString(name,"").isEmpty())continue;
+            long id=Long.parseLong(read(name));
+            if(id<=0 || id>=(1L<<53))throw new IllegalStateException();
+            ids.put(id);
+        }
+        return ids;
     }
 
     private static String encode(byte[] bytes) { return Base64.encodeToString(bytes, Base64.NO_WRAP); }
