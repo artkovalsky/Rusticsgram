@@ -24,13 +24,14 @@ final class Conversation {
     private final TextView title, status, reply;
     private final Button older, newer, unread, latest, mediaOnlyButton;
     private JSONObject mediaOnly;
-    private boolean allowPoll, allowPhoto, allowVideo;
+    private boolean allowPoll, allowPhoto, allowVideo, allowSticker;
     private final ImageButton action;
     private final ImageButton botToggle, formatButton;
     private final BotReplyKeyboard botKeyboard;
     private final ScheduledMessages scheduled;
     private ChatSearch search;
     private SharedMedia sharedMedia;
+    private StickerCatalog stickerCatalog;
     private boolean showBotKeyboard=true;
     private ImageButton callButton;
     private final EditText draft;
@@ -541,6 +542,30 @@ final class Conversation {
                 && generation==queue.optLong("generation");
     }
     long attachmentReply(){return replyId;}
+    long catalogTopic(){return topic;}
+    void openStickerCatalog(boolean emoji){
+        if(!host.canAttach(this))return;
+        if(stickerCatalog!=null)stickerCatalog.close();
+        stickerCatalog=new StickerCatalog(host,this,emoji);
+        stickerCatalog.open();
+    }
+    boolean canSelectCatalogItem(boolean emoji){
+        return host.canAttach(this) && !composeHidden() && (emoji || (allowSticker && editId==0));
+    }
+    void selectCatalogItem(JSONObject item,boolean emoji){
+        if(!canSelectCatalogItem(emoji))return;
+        if(emoji){
+            String customId=item.optString("customId","");
+            if(validCustomId(customId))insertEmoji(emojiFallback(item),customId);
+        }else if(item.optInt("file")>0){
+            host.cmd("sticker","chat",id,"file",item.optInt("file"),"width",item.optInt("width"),
+                "height",item.optInt("height"),"emoji",item.optString("emoji"),"reply",replyId,
+                "generation",generation,"topic",topic);
+            // Opening the latest page advances the generation used by this send.
+            if(detached)host.cmd("latest");
+            clearReply();
+        }
+    }
     boolean sameAttachmentContext(long openedGeneration,long openedReply){
         return generation==openedGeneration && replyId==openedReply && host.canAttach(this);
     }
@@ -611,6 +636,7 @@ final class Conversation {
     }
     boolean clearSelection(){return selection.clear();}
     void pause(){
+        if(stickerCatalog!=null){stickerCatalog.close();stickerCatalog=null;}
         selection.reset();
         actionToken++;
         scheduled.close();
@@ -631,7 +657,7 @@ final class Conversation {
     private void emojiPicker(){
         String[] choices={"😀","😂","🥰","😍","😊","😉","😭","😎","🤔","😮","😢","😡","👍","👎","👏","🙏","❤️","🔥","🎉","✨","Наборы кастомных emoji"};
         new AlertDialog.Builder(host).setTitle("Emoji").setItems(choices,(d,i)->{
-            if(i==choices.length-1)host.cmd("emojiSets","chat",id);else insertEmoji(choices[i],null);
+            if(i==choices.length-1)openStickerCatalog(true);else insertEmoji(choices[i],null);
         }).show();
     }
 
@@ -784,6 +810,7 @@ final class Conversation {
         mediaOnly=writable || secret || channel?null:chat.optJSONObject("mediaOnly");
         allowPhoto=allowed(chat,"photo","can_send_photos");
         allowVideo=allowed(chat,"video","can_send_videos");
+        allowSticker=allowed(chat,"sticker","can_send_other_messages");
         allowPoll=!secret && allowed(chat,"poll","can_send_polls") && !chat.optBoolean("direct")
             && (user==0 || chat.optBoolean("bot") || chat.optBoolean("saved"));
         mediaOnlyButton.setVisibility(mediaOnly!=null?View.VISIBLE:View.GONE);
@@ -805,7 +832,10 @@ final class Conversation {
             else {lastUnreadPage=historyPage;rows.unreadStart=focusId;}
         }
         if(focusId!=0 || generation!=updatedGeneration)rows.focus(focusId,list);
-        if(generation!=updatedGeneration){reactionToken++;deleteToken++;scheduled.close();closeSearchPanels();}
+        if(generation!=updatedGeneration){
+            reactionToken++;deleteToken++;scheduled.close();closeSearchPanels();
+            if(stickerCatalog!=null){stickerCatalog.close();stickerCatalog=null;}
+        }
         generation=updatedGeneration;
         long keyboardMessage=botKeyboard.message();
         botKeyboard.bind(e.optJSONObject("replyKeyboard"));
@@ -826,6 +856,7 @@ final class Conversation {
 
     void event(JSONObject e){
         switch(e.optString("event")){
+            case "stickerCatalog":if(stickerCatalog!=null)stickerCatalog.event(e);break;
             case "selectionDeleteChoices":case "selectionResult":selection.event(e);break;
             case "chatSearch":if(search!=null)search.event(e);break;
             case "sharedMedia":if(sharedMedia!=null)sharedMedia.event(e);break;

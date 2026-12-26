@@ -22,13 +22,18 @@ mod message_pins;
 mod music;
 pub(crate) mod polls;
 mod profile;
+mod proxy_list;
 mod recipients;
 mod reply_keyboard;
 mod schedule;
 mod scheduled_list;
 mod selection;
 mod shared_media;
+mod sign_in;
 mod sponsored;
+mod sticker_catalog;
+#[cfg(test)]
+mod sticker_catalog_tests;
 #[cfg(test)]
 mod tests;
 mod unread;
@@ -62,6 +67,7 @@ pub struct Engine {
     pub events: Vec<V>,
     pub closed: bool,
     auth: String,
+    sign_in: sign_in::SignIn,
     params: V,
     foreground: bool,
     alerts: bool,
@@ -80,6 +86,7 @@ pub struct Engine {
     recovering: HashMap<String, bool>,
     chat: i64,
     forum: Option<forum::Forum>,
+    forum_online: bool,
     global_search: global_search::GlobalSearch,
     checking_forum: bool,
     inline_pending: Option<(u64, i64, u64)>,
@@ -105,6 +112,7 @@ pub struct Engine {
     pin_serial: u64,
     pending_pins: HashMap<(i64, bool), u64>,
     selection: Option<selection::Selection>,
+    sticker_catalog: sticker_catalog::Catalog,
     selection_serial: u64,
     last_selection_token: i64,
     recipients: recipients::Recipients,
@@ -135,6 +143,7 @@ pub struct Engine {
     uploads: HashMap<(i64, i64), String>,
     albums: albums::Albums,
     diagnostics: diagnostics::Diagnostics,
+    proxies: proxy_list::ProxyList,
 }
 
 impl Engine {
@@ -223,6 +232,7 @@ impl Engine {
         );
     }
     fn clear_transient_views(&mut self) {
+        self.forget_forum_account();
         self.selection = None;
         self.clear_panels();
     }
@@ -233,6 +243,7 @@ impl Engine {
         self.pending_pins.clear();
     }
     fn clear_panels(&mut self) {
+        self.clear_sticker_catalog();
         self.close_cache();
         self.reset_auto_profile();
         self.community = Default::default();
@@ -245,6 +256,7 @@ impl Engine {
     }
     fn authorize(&mut self, a: &V) {
         if ty(a).strip_prefix("authorizationState") != Some(self.auth.as_str()) {
+            self.close_proxies();
             self.diagnostics_invalidate();
         }
         if self.auth == "Ready" && ty(a) != "authorizationStateReady" {
@@ -275,8 +287,7 @@ impl Engine {
             "Closed" => self.closed = true,
             _ => {}
         }
-        self.events.push(json!({"event":"auth","stage":self.auth,"hint":s(&a["password_hint"]),
-            "method":ty(&a["code_info"]["type"]),"email":s(&a["code_info"]["email_address_pattern"])}));
+        self.sign_in_prompt(a);
     }
     fn resume_network(&mut self) {
         self.idle_requested = false;
@@ -351,6 +362,7 @@ impl Engine {
         self.comments = None;
         self.forum = None;
         self.checking_forum = false;
+        self.clear_sticker_catalog();
         if self.chat != 0 {
             self.send(json!({"@type":"closeChat","chat_id":self.chat,"@extra":["quiet"]}));
         }
@@ -487,6 +499,16 @@ impl Engine {
 
     fn compose(&mut self, c: &V) {
         let id = self.chat;
+        if c["cmd"] == "sticker"
+            && c.get("generation").is_some()
+            && !self.catalog_sticker_send_allowed(c)
+        {
+            self.reject_send(c);
+            if self.foreground && c["generation"] == self.generation && n(&c["chat"]) == self.chat {
+                self.error("Стикер недоступен. Проверьте подключение и права чата");
+            }
+            return;
+        }
         if id == 0
             || n(&c["chat"]) != id
             || n(&c["topic"]) != self.topic_id()
@@ -643,8 +665,8 @@ impl Engine {
                     self.events.push(json!({"event":"avatar","id":id,"file":file,"token":c["token"],"path":""}));
                 }
             }
-            "close" => { self.diagnostics_invalidate(); self.stop_music(); self.clear_transient_views(); self.send(json!({"@type":"close"})); },
-            "logout" => { self.diagnostics_invalidate(); self.stop_music(); self.clear_transient_views(); self.send(json!({"@type":"logOut"})); },
+            "close" => { self.close_proxies(); self.diagnostics_invalidate(); self.stop_music(); self.clear_transient_views(); self.send(json!({"@type":"close"})); },
+            "logout" => { self.close_proxies(); self.diagnostics_invalidate(); self.stop_music(); self.clear_transient_views(); self.send(json!({"@type":"logOut"})); },
             "idle" if !self.foreground && self.auth=="Ready" => self.idle_requested=true,
             "foreground" => {
                 if c["active"]==true { self.resume_network(); }
@@ -659,27 +681,16 @@ impl Engine {
                 if self.auth=="Ready" { self.online(); self.start_inbox(); }
                 if !self.foreground {
                     self.cancel_emoji_motion(None);
+                    self.close_proxies();
                     self.diagnostics_invalidate();
                     self.pause_selection();
                     self.clear_panels();
                     self.cancel_media();
                 }
             }
-            "auth" => {
-                let mut req=match self.auth.as_str() {
-                    "WaitPhoneNumber" => json!({"@type":"setAuthenticationPhoneNumber","phone_number":value.trim()}),
-                    "WaitCode" => json!({"@type":"checkAuthenticationCode","code":value.trim()}),
-                    "WaitPassword" => json!({"@type":"checkAuthenticationPassword","password":value}),
-                    "WaitEmailAddress" => json!({"@type":"setAuthenticationEmailAddress","email_address":value.trim()}),
-                    "WaitEmailCode" => json!({"@type":"checkAuthenticationEmailCode",
-                        "code":{"@type":"emailAddressAuthenticationCode","code":value.trim()}}),
-                    _ => return,
-                };
-                req["@extra"]=json!(["login"]);
-                self.send(req);
-            }
-            "resend" if self.auth=="WaitCode" => self.send(json!({"@type":"resendAuthenticationCode"})),
+            "auth" | "resend" | "qrLogin" | "register" | "cancelLogin" => self.sign_in_command(c),
             "connectionDiagnostics" => self.diagnostics_start(c),
+            "savedProxies" => self.proxies_command(c),
             "connectionDiagnosticsClose" => self.diagnostics_close(n(&c["token"])),
             "proxy" => {
                 let Some(proxy)=diagnostics::mtproto(c) else {
@@ -802,6 +813,7 @@ impl Engine {
                 self.forum_page(c["refresh"]==true),
             "forumOpen" if self.foreground && self.chat==n(&c["chat"]) && self.topic_id()==0
                 && self.generation==c["generation"].as_u64().unwrap_or_default() => self.open_topic_with_unread(id,c["openUnread"]==true),
+            "forumManage" => self.forum_manage(c),
             "latest" if self.topic_id()!=0 => self.open_topic(self.topic_id()),
             "latest" if self.chat!=0 && self.forum.is_none() => self.open(self.chat),
             "older" if self.history.older && !self.history.loading => {
@@ -855,6 +867,7 @@ impl Engine {
             }
             "stickers" => self.send(json!({"@type":"getRecentStickers","is_attached":false,"@extra":["stickers",self.generation]})),
             "stickerSets" if self.foreground && self.chat==n(&c["chat"]) => self.send(json!({"@type":"getInstalledStickerSets","sticker_type":{"@type":"stickerTypeRegular"},"@extra":["stickerSets",self.generation]})),
+            "stickerCatalog" => self.sticker_catalog_command(c),
             "emojiSets" if self.foreground && self.chat==n(&c["chat"]) => self.send(json!({"@type":"getInstalledStickerSets","sticker_type":{"@type":"stickerTypeCustomEmoji"},"@extra":["emojiSets",self.generation]})),
             "stickerSet" if self.foreground && self.chat==n(&c["chat"]) && n(&c["set"])!=0 => self.send(json!({"@type":"getStickerSet","set_id":c["set"],"@extra":["stickerSet",self.generation]})),
             "emojiSet" if self.foreground && self.chat==n(&c["chat"]) && n(&c["set"])!=0 => self.send(json!({"@type":"getStickerSet","set_id":c["set"],"@extra":["emojiSet",self.generation]})),

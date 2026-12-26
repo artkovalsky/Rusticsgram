@@ -65,7 +65,7 @@ final class Attachments {
             items.put("Выбрать видеокружок",()->choose(VIDEO,target,0));
             items.put("Записать видеокружок",()->choose(CAMERA,target,0));
         }
-        if(!limited)items.put("Наборы стикеров",()->host.cmd("stickerSets","chat",target.id));
+        if(!limited)items.put("Каталог стикеров",()->target.openStickerCatalog(false));
         if(limited && target.canUpload("voice"))items.put("Записать голосовое",()->host.microphone(0));
         if(target.canAlbumPhoto() || target.canAlbumVideo())items.put("Альбом",()->{
             reset();

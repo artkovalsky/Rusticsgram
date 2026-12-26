@@ -25,7 +25,7 @@ fn state_name(state: &str) -> &'static str {
     }
 }
 
-fn error_reason(u: &V) -> &'static str {
+pub(super) fn error_reason(u: &V) -> &'static str {
     let message = s(&u["message"]).to_ascii_uppercase();
     let code = n(&u["code"]);
     if code == 408 || message.contains("TIMEOUT") || message.contains("TIMED OUT") {

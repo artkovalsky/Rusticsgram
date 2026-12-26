@@ -18,6 +18,7 @@ import org.json.JSONObject;
 final class ConnectionDiagnostics {
     private static final AtomicLong SERIAL = new AtomicLong();
     private final MainActivity host;
+    final SavedProxies saved;
     private AlertDialog dialog;
     private TextView message;
     private long token;
@@ -27,6 +28,7 @@ final class ConnectionDiagnostics {
 
     ConnectionDiagnostics(MainActivity host) {
         this.host = host;
+        saved = new SavedProxies(host);
     }
 
     private boolean begin(boolean editor) {
@@ -84,6 +86,11 @@ final class ConnectionDiagnostics {
         ui.pad(form, 20, 16);
         scroll.addView(form, Ui.FILL, Ui.WRAP);
         form.addView(ui.text("Прокси MTProto", 20, ui.ink, true), Ui.FILL, Ui.WRAP);
+        form.addView(action("Сохранённые прокси", () -> {
+            if (window != windowSerial || !currentScope()) return;
+            close();
+            saved.show(null,null,null);
+        }), Ui.FILL, Ui.WRAP);
         ui.gap(form, 12);
         EditText server = ui.field("Сервер", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI, 255);
         EditText port = ui.field("Порт", InputType.TYPE_CLASS_NUMBER, 5);
@@ -111,6 +118,16 @@ final class ConnectionDiagnostics {
             host.cmd("connectionDiagnostics", "candidate", true, "token", token,
                     "host", server.getText().toString(), "port", port.getText().toString(),
                     "secret", secret.getText().toString());
+        }), Ui.FILL, Ui.WRAP);
+        form.addView(action("Сохранить без включения", () -> {
+            if (window != windowSerial || !currentScope()) return;
+            String address=server.getText().toString(), number=port.getText().toString(), key=secret.getText().toString();
+            if(address.trim().isEmpty() || number.isEmpty() || key.trim().isEmpty()){
+                message.setText("Укажите адрес, порт и секрет прокси");
+                return;
+            }
+            close();
+            saved.show(address,number,key);
         }), Ui.FILL, Ui.WRAP);
         form.addView(action("Включить", () -> {
             if (window != windowSerial || !currentScope()) return;
@@ -167,6 +184,7 @@ final class ConnectionDiagnostics {
     }
 
     void close() {
+        saved.close();
         if (dialog == null) return;
         AlertDialog previous = dialog;
         finish();

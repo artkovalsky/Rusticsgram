@@ -46,6 +46,7 @@ final class Native {
     private JSONObject deferredSent, deferredSelection;
     private int epoch;
     private int slot;
+    private final long[] users=new long[4];
     private boolean started, switching;
 
     private Native(Context context) {
@@ -59,6 +60,11 @@ final class Native {
 
     int slot() { return slot; }
     int epoch() { return epoch; }
+    JSONArray otherUsers(){
+        JSONArray ids=new JSONArray();
+        for(int i=1;i<users.length;i++) if(i!=slot && users[i]>0)ids.put(users[i]);
+        return ids;
+    }
     boolean currentConnection(int requestedSlot,int requestedEpoch) {
         return started && !switching && slot==requestedSlot && epoch==requestedEpoch;
     }
@@ -259,13 +265,17 @@ final class Native {
                 idleLater(15000);
             }
             if("WaitPhoneNumber".equals(e.optString("stage")) || "LoggingOut".equals(e.optString("stage"))){
+                users[slot]=0;
                 AutoDownload.clear(app,slot);
                 Delivery.stop(app);
                 Calls.clearIncoming(app);
             }
             if (!"Ready".equals(e.optString("stage"))) screen = profile = null;
         }
-        if (type.equals("me")) profile = e;
+        if (type.equals("me")) {
+            profile=e;
+            users[slot]=e.optLong("id");
+        }
         if (type.equals("connection")) {
             connection=e;
             if("preview".equals(BuildConfig.BUILD_TYPE) && Push.active(app)){

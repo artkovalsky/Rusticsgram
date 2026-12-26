@@ -14,11 +14,188 @@ pub(super) struct Forum {
     error: bool,
     request: u64,
     can_manage: bool,
+    can_delete: bool,
+    member_active: bool,
+    member_default: bool,
+    restricted_create: bool,
+    default_create: bool,
+    permission_epoch: u64,
+    role_epoch: u64,
+    general_hidden: bool,
+    general_epoch: u64,
+    icons: Vec<V>,
+    icons_loading: bool,
+    icons_serial: u64,
+    manage_serial: u64,
+    manage_pending: Option<u64>,
     count_requests: BTreeSet<i64>,
     page_updates: VecDeque<V>,
 }
 
 impl Engine {
+    pub(super) fn forget_forum_account(&mut self) {
+        if self.forum.is_some() || self.checking_forum {
+            self.leave();
+        }
+    }
+
+    pub(super) fn forum_connection(&mut self, state: &str) {
+        let online = state == "connectionStateReady";
+        if self.forum_online == online {
+            return;
+        }
+        self.forum_online = online;
+        let Some(forum) = &mut self.forum else { return };
+        forum.dirty = true;
+        if !online {
+            forum.role_epoch += 1;
+            forum.permission_epoch += 1;
+            forum.general_epoch += 1;
+            forum.icons_serial += 1;
+            forum.icons_loading = false;
+            forum.can_manage = false;
+            forum.can_delete = false;
+            forum.member_active = false;
+            forum.member_default = false;
+            forum.restricted_create = false;
+            forum.default_create = false;
+            forum.loading = false;
+            forum.page_updates.clear();
+            forum.count_requests.clear();
+            self.forget_forum_manage();
+            return;
+        }
+        // Updates received while disconnected may describe the old membership.
+        forum.role_epoch += 1;
+        forum.permission_epoch += 1;
+        forum.can_manage = false;
+        forum.can_delete = false;
+        forum.member_active = false;
+        forum.member_default = false;
+        forum.restricted_create = false;
+        forum.default_create = false;
+        let role_epoch = forum.role_epoch;
+        let supergroup = n(&self.chats[&self.chat]["supergroup"]);
+        self.send(json!({"@type":"getSupergroup","supergroup_id":supergroup,
+            "@extra":["forumRole",self.generation,role_epoch]}));
+        self.forum_permissions_request();
+        self.forum_page(true);
+    }
+
+    fn forget_forum_manage(&mut self) {
+        let pending = self
+            .forum
+            .as_mut()
+            .is_some_and(|f| f.manage_pending.take().is_some());
+        if pending {
+            self.events
+                .push(json!({"event":"forumManage","chat":self.chat,
+                "generation":self.generation,"kind":"unknown"}));
+        }
+    }
+
+    pub(super) fn forum_manage(&mut self, command: &V) {
+        if !self.foreground
+            || self.auth != "Ready"
+            || !self.forum_online
+            || self.chat != n(&command["chat"])
+            || self.generation != command["generation"].as_u64().unwrap_or_default()
+        {
+            return;
+        }
+        let Some(forum) = &self.forum else { return };
+        if forum.selected != 0 || forum.manage_pending.is_some() {
+            return;
+        }
+        let title = s(&command["title"]).trim();
+        let valid_title = !title.is_empty()
+            && title.encode_utf16().count() <= 128
+            && !title.chars().any(char::is_control);
+        let id = n(&command["id"]);
+        let edit_icon = command["editIcon"] == true;
+        let icon = command.get("icon").unwrap_or(&V::Null);
+        let valid_icon = forum.valid_icon(icon);
+        let color = command.get("color").map_or(0x6FB9F0, n);
+        let valid_color = matches!(
+            color,
+            0x6FB9F0 | 0xFFD67E | 0xCB86DB | 0x8EEE98 | 0xFF93B2 | 0xFB6F5F
+        );
+        let request = match s(&command["action"]) {
+            "create"
+                if forum.can_create()
+                    && valid_title
+                    && valid_color
+                    && (icon.is_null() || valid_icon) =>
+            {
+                json!({"@type":"createForumTopic","chat_id":self.chat,"name":title,
+                    "is_name_implicit":false,"icon":{"@type":"forumTopicIcon","color":color,
+                        "custom_emoji_id":if icon.is_null() {"0".to_owned()} else {n(icon).to_string()}}})
+            }
+            "edit"
+                if (valid_title || (title.is_empty() && edit_icon))
+                    && (!edit_icon || (id != 1 && valid_icon))
+                    && forum
+                        .topics
+                        .get(&id)
+                        .is_some_and(|topic| forum.can_edit(topic)) =>
+            {
+                json!({"@type":"editForumTopic","chat_id":self.chat,"forum_topic_id":id,"name":title,
+                    "edit_icon_custom_emoji":edit_icon,"icon_custom_emoji_id":if edit_icon {n(icon).to_string()} else {"0".to_owned()}})
+            }
+            "close"
+                if command["value"].is_boolean()
+                    && (command["value"] != true || command["confirmed"] == true)
+                    && forum.topics.get(&id).is_some_and(|topic| {
+                        forum.can_edit(topic) && topic["closed"] != command["value"]
+                    }) =>
+            {
+                json!({"@type":"toggleForumTopicIsClosed","chat_id":self.chat,
+                    "forum_topic_id":id,"is_closed":command["value"]})
+            }
+            "pin"
+                if forum.can_manage
+                    && command["value"].is_boolean()
+                    && forum
+                        .topics
+                        .get(&id)
+                        .is_some_and(|topic| topic["pinned"] != command["value"]) =>
+            {
+                json!({"@type":"toggleForumTopicIsPinned","chat_id":self.chat,
+                    "forum_topic_id":id,"is_pinned":command["value"]})
+            }
+            "hide"
+                if forum.can_manage
+                    && id == 1
+                    && command["value"].is_boolean()
+                    && (command["value"] != true || command["confirmed"] == true)
+                    && (forum.general_hidden || forum.topics.contains_key(&1))
+                    && forum.general_hidden != (command["value"] == true) =>
+            {
+                json!({"@type":"toggleGeneralForumTopicIsHidden","chat_id":self.chat,
+                    "is_hidden":command["value"]})
+            }
+            "delete"
+                if id != 1
+                    && command["confirmed"] == true
+                    && forum
+                        .topics
+                        .get(&id)
+                        .is_some_and(|topic| forum.can_delete_topic(topic)) =>
+            {
+                json!({"@type":"deleteForumTopic","chat_id":self.chat,"forum_topic_id":id})
+            }
+            _ => return,
+        };
+        let forum = self.forum.as_mut().unwrap();
+        forum.manage_serial += 1;
+        let serial = forum.manage_serial;
+        forum.manage_pending = Some(serial);
+        forum.dirty = true;
+        let mut request = request;
+        request["@extra"] = json!(["forumManage", self.generation, serial]);
+        self.send(request);
+    }
+
     fn forum_count(&mut self, id: i64, retried: bool) {
         self.send(
             json!({"@type":"getForumTopic","chat_id":self.chat,"forum_topic_id":id,
@@ -84,12 +261,99 @@ impl Engine {
         }
         let Some(forum) = &mut self.forum else { return };
         let status = &group["status"];
-        forum.can_manage = ty(status) == "chatMemberStatusCreator"
-            || status["rights"]["can_manage_topics"] == true;
+        let old_access = (
+            forum.can_manage,
+            forum.can_delete,
+            forum.member_active,
+            forum.member_default,
+            forum.restricted_create,
+        );
+        forum.role_epoch += 1;
+        forum.member_active = matches!(
+            ty(status),
+            "chatMemberStatusMember" | "chatMemberStatusAdministrator"
+        ) || (matches!(
+            ty(status),
+            "chatMemberStatusCreator" | "chatMemberStatusRestricted"
+        ) && status["is_member"] == true);
+        forum.can_manage = (ty(status) == "chatMemberStatusCreator" && status["is_member"] == true)
+            || (ty(status) == "chatMemberStatusAdministrator"
+                && status["rights"]["can_manage_topics"] == true);
+        forum.can_delete = (ty(status) == "chatMemberStatusCreator" && status["is_member"] == true)
+            || (ty(status) == "chatMemberStatusAdministrator"
+                && status["rights"]["can_delete_messages"] == true);
+        forum.member_default = matches!(
+            ty(status),
+            "chatMemberStatusMember" | "chatMemberStatusAdministrator"
+        );
+        forum.restricted_create = ty(status) == "chatMemberStatusRestricted"
+            && status["is_member"] == true
+            && status["permissions"]["can_create_topics"] == true;
+        forum.dirty = true;
         self.dirty_history |= forum.selected != 0;
+        let changed = old_access
+            != (
+                forum.can_manage,
+                forum.can_delete,
+                forum.member_active,
+                forum.member_default,
+                forum.restricted_create,
+            );
+        if changed {
+            self.forget_forum_manage();
+        }
+    }
+
+    pub(super) fn update_forum_permissions(&mut self, chat: i64, permissions: &V) {
+        if self.chat != chat {
+            return;
+        }
+        let Some(forum) = &mut self.forum else { return };
+        let revoked = forum.default_create && permissions["can_create_topics"] != true;
+        forum.permission_epoch += 1;
+        forum.default_create = permissions["can_create_topics"] == true;
+        forum.dirty = true;
+        if revoked {
+            self.forget_forum_manage();
+        }
+    }
+
+    fn forum_permissions_request(&mut self) {
+        let Some(forum) = &mut self.forum else { return };
+        forum.permission_epoch += 1;
+        let epoch = forum.permission_epoch;
+        self.send(json!({"@type":"getChat","chat_id":self.chat,
+            "@extra":["forumAccess",self.generation,epoch]}));
+    }
+
+    fn forum_role_request(&mut self) {
+        let Some(forum) = &mut self.forum else { return };
+        forum.role_epoch += 1;
+        let epoch = forum.role_epoch;
+        let supergroup = n(&self.chats[&self.chat]["supergroup"]);
+        self.send(json!({"@type":"getSupergroup","supergroup_id":supergroup,
+            "@extra":["forumRole",self.generation,epoch]}));
+    }
+
+    fn forum_icons_request(&mut self) {
+        let Some(forum) = &mut self.forum else { return };
+        if !self.forum_online
+            || forum.selected != 0
+            || forum.icons_loading
+            || !forum.icons.is_empty()
+        {
+            return;
+        }
+        forum.icons_loading = true;
+        forum.icons_serial += 1;
+        let serial = forum.icons_serial;
+        self.send(json!({"@type":"getForumTopicDefaultIcons","@extra":["forumIcons",self.generation,serial]}));
     }
 
     pub(super) fn forum_page(&mut self, refresh: bool) {
+        if refresh {
+            self.forum_icons_request();
+        }
         let Some(forum) = &mut self.forum else { return };
         if forum.selected != 0 || forum.loading || (!refresh && !forum.more) {
             return;
@@ -117,6 +381,7 @@ impl Engine {
                 "supergroup" if value["is_forum"] == true => {
                     self.forum = Some(Forum::default());
                     self.update_forum_member(value);
+                    self.forum_permissions_request();
                     self.forum_page(true);
                 }
                 "supergroup" => {
@@ -132,6 +397,75 @@ impl Engine {
             return;
         }
         let Some(forum) = &mut self.forum else { return };
+        if extra[0] == "forumIcons" {
+            if extra[2].as_u64() == Some(forum.icons_serial) && forum.icons_loading {
+                forum.icons_loading = false;
+                if ty(value) == "stickers" {
+                    let mut seen = BTreeSet::new();
+                    for sticker in array(&value["stickers"]).iter().take(128) {
+                        let full = &sticker["full_type"];
+                        let id = n(&full["custom_emoji_id"]);
+                        if ty(full) == "stickerFullTypeCustomEmoji" && id > 0 && seen.insert(id) {
+                            forum.icons.push(
+                                json!({"id":id.to_string(),"emoji":clip(s(&sticker["emoji"]),32)}),
+                            );
+                        }
+                    }
+                    forum.dirty = true;
+                }
+            }
+            return;
+        }
+        if extra[0] == "forumRole" {
+            if extra[2].as_u64() == Some(forum.role_epoch)
+                && ty(value) == "supergroup"
+                && n(&value["id"]) == n(&self.chats[&self.chat]["supergroup"])
+            {
+                self.update_forum_member(value);
+            }
+            return;
+        }
+        if extra[0] == "forumAccess" {
+            if extra[2].as_u64() == Some(forum.permission_epoch)
+                && ty(value) == "chat"
+                && n(&value["id"]) == self.chat
+            {
+                forum.default_create = value["permissions"]["can_create_topics"] == true;
+                forum.dirty = true;
+            }
+            return;
+        }
+        if extra[0] == "forumGeneral" {
+            if extra[2].as_u64() == Some(forum.general_epoch)
+                && forum.can_manage
+                && ty(value) == "forumTopic"
+                && n(&value["info"]["forum_topic_id"]) == 1
+                && n(&value["info"]["chat_id"]) == self.chat
+            {
+                forum.general_hidden = value["info"]["is_hidden"] == true;
+                forum.dirty = true;
+            }
+            return;
+        }
+        if extra[0] == "forumManage" {
+            if extra[2].as_u64() != forum.manage_pending {
+                return;
+            }
+            forum.manage_pending = None;
+            forum.dirty = true;
+            let success = matches!(ty(value), "ok" | "forumTopicInfo");
+            self.events.push(
+                json!({"event":"forumManage","chat":self.chat,"generation":self.generation,
+                "kind":if success { "done" } else { "error" }}),
+            );
+            // A page requested before the mutation may contain the old topic state.
+            forum.loading = false;
+            forum.page_updates.clear();
+            if self.foreground && self.forum_online {
+                self.forum_page(true);
+            }
+            return;
+        }
         if extra[0] == "forumCount" {
             let id = n(&extra[2]);
             forum.count_requests.remove(&id);
@@ -177,6 +511,10 @@ impl Engine {
         for item in array(&value["topics"]) {
             let info = &item["info"];
             let id = n(&info["forum_topic_id"]);
+            if id == 1 {
+                forum.general_hidden = info["is_hidden"] == true;
+                forum.general_epoch += 1;
+            }
             if id <= 0
                 || info["is_hidden"] == true
                 || (forum.topics.len() >= TOPIC_LIMIT && !forum.topics.contains_key(&id))
@@ -205,6 +543,18 @@ impl Engine {
                 self.update_forum(&update);
             }
         }
+        if refresh {
+            let Some(forum) = &mut self.forum else { return };
+            if forum.can_manage && !forum.topics.contains_key(&1) {
+                // Telegram assigns ID 1 to the General topic, including when hidden.
+                forum.general_epoch += 1;
+                let epoch = forum.general_epoch;
+                self.send(
+                    json!({"@type":"getForumTopic","chat_id":self.chat,"forum_topic_id":1,
+                    "@extra":["forumGeneral",self.generation,epoch]}),
+                );
+            }
+        }
     }
 
     pub(super) fn open_topic(&mut self, id: i64) {
@@ -224,6 +574,9 @@ impl Engine {
             ..Default::default()
         };
         forum.selected = id;
+        forum.manage_pending = None;
+        forum.icons_loading = false;
+        forum.icons_serial += 1;
         forum.loading = false;
         forum.page_updates.clear();
         forum.count_requests.clear();
@@ -299,6 +652,10 @@ impl Engine {
         self.history = History::default();
         self.dirty_history = false;
         self.cancel_media();
+        if self.forum_online {
+            self.forum_role_request();
+            self.forum_permissions_request();
+        }
         self.forum_page(true);
         true
     }
@@ -325,6 +682,11 @@ impl Engine {
             });
         }
         let id = n(&data["forum_topic_id"]);
+        if is_info && id == 1 {
+            forum.general_epoch += 1;
+            forum.general_hidden = data["is_hidden"] == true;
+            forum.dirty = true;
+        }
         if is_info && data["is_hidden"] == true {
             forum.topics.remove(&id);
             if forum.selected == 0 {
@@ -424,12 +786,47 @@ impl Engine {
                 Reverse(n(&topic["order"])),
             )
         });
+        let topics: Vec<V> = topics
+            .into_iter()
+            .map(|topic| {
+                let mut item = topic.clone();
+                let id = n(&topic["id"]);
+                item["canEdit"] = json!(self.forum_online && forum.can_edit(topic));
+                item["canClose"] = item["canEdit"].clone();
+                item["canPin"] = json!(self.forum_online && forum.can_manage);
+                item["canHide"] = json!(self.forum_online && forum.can_manage && id == 1);
+                item["canDelete"] =
+                    json!(self.forum_online && id != 1 && forum.can_delete_topic(topic));
+                item
+            })
+            .collect();
         self.events.push(json!({"event":"forum","chat":self.chat,"title":self.chats[&self.chat]["title"],
-            "generation":self.generation,"items":topics,"loading":forum.loading,"more":forum.more,"failed":forum.error}));
+            "generation":self.generation,"items":topics,"loading":forum.loading,"more":forum.more,"failed":forum.error,
+            "canCreate":self.forum_online && forum.can_create(),"online":self.forum_online,
+            "busy":forum.manage_pending.is_some(),"icons":forum.icons,
+            "generalHidden":self.forum_online && forum.can_manage && forum.general_hidden}));
     }
 }
 
 impl Forum {
+    fn valid_icon(&self, icon: &V) -> bool {
+        let valid_number = icon.as_i64().is_some() || s(icon).parse::<i64>().is_ok();
+        let id = n(icon);
+        valid_number && (id == 0 || (id > 0 && self.icons.iter().any(|item| n(&item["id"]) == id)))
+    }
+
+    fn can_edit(&self, topic: &V) -> bool {
+        self.can_manage || (self.member_active && topic["owned"] == true)
+    }
+
+    fn can_delete_topic(&self, topic: &V) -> bool {
+        self.can_delete || (self.member_active && topic["owned"] == true)
+    }
+
+    fn can_create(&self) -> bool {
+        self.can_manage || self.restricted_create || (self.member_default && self.default_create)
+    }
+
     fn record_page_update(&mut self, update: V) {
         if self.page_updates.len() == 512 {
             self.page_updates.pop_front();
@@ -437,3 +834,6 @@ impl Forum {
         self.page_updates.push_back(update);
     }
 }
+
+#[cfg(test)]
+mod manage_tests;
