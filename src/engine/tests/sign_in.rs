@@ -106,7 +106,7 @@ fn registration_without_a_server_terms_object_still_needs_explicit_consent() {
 }
 
 #[test]
-fn qr_cancellation_is_never_an_authenticated_logout() {
+fn qr_cancellation_checks_the_current_tdlib_state_before_resetting_the_login() {
     let mut e = Engine::new(&json!({}));
     e.requests.clear();
     let bad = enter(
@@ -119,12 +119,57 @@ fn qr_cancellation_is_never_an_authenticated_logout() {
     e.command(&json!({"cmd":"cancelLogin","revision":bad["revision"]}));
     assert!(e.requests.is_empty());
     e.command(&cancel);
-    assert_eq!(ty(&e.requests.pop().unwrap()), "logOut");
+    let check = e.requests.pop().unwrap();
+    assert_eq!(ty(&check), "getAuthorizationState");
+    e.update(&json!({"@type":"authorizationStateReady","@extra":check["@extra"]}));
+    assert!(e.requests.is_empty());
     let ready = enter(&mut e, json!({"@type":"authorizationStateReady"}));
     e.requests.clear();
     e.command(&cancel);
     e.command(&json!({"cmd":"cancelLogin","revision":ready["revision"],"confirmed":true}));
     assert!(e.requests.is_empty());
+}
+
+#[test]
+fn confirmed_login_reset_requires_an_unchanged_unfinished_authorization() {
+    for (stage, transition) in [
+        ("WaitOtherDeviceConfirmation", "ready_before_check"),
+        ("WaitOtherDeviceConfirmation", "ready_in_queue"),
+        ("WaitRegistration", "background"),
+        ("WaitOtherDeviceConfirmation", "error"),
+        ("WaitRegistration", "cancel"),
+        ("WaitOtherDeviceConfirmation", "cancel"),
+    ] {
+        let mut e = Engine::new(&json!({}));
+        e.requests.clear();
+        let kind = format!("authorizationState{stage}");
+        let prompt = enter(&mut e, json!({"@type":kind,"link":"tg://login?token=code"}));
+        e.command(&json!({"cmd":"cancelLogin","revision":prompt["revision"],"confirmed":true}));
+        let check = e.requests.pop().unwrap();
+        assert_eq!(ty(&check), "getAuthorizationState");
+        if transition == "ready_before_check" {
+            enter(&mut e, json!({"@type":"authorizationStateReady"}));
+        }
+        let state = if transition == "error" {
+            "error"
+        } else {
+            &kind
+        };
+        e.update(&json!({"@type":state,"link":"tg://login?token=code","@extra":check["@extra"]}));
+        assert!(!e.requests.iter().any(|r| ty(r) == "logOut"));
+        if transition == "ready_in_queue" {
+            enter(&mut e, json!({"@type":"authorizationStateReady"}));
+        } else if transition == "background" {
+            e.command(&json!({"cmd":"foreground","active":false}));
+        }
+        e.td_queue_drained();
+        e.td_queue_drained();
+        assert_eq!(
+            e.requests.iter().filter(|r| ty(r) == "logOut").count(),
+            usize::from(transition == "cancel"),
+            "{transition}"
+        );
+    }
 }
 
 #[test]

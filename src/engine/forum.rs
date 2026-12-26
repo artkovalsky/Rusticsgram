@@ -23,6 +23,7 @@ pub(super) struct Forum {
     role_epoch: u64,
     general_hidden: bool,
     general_epoch: u64,
+    general_check: bool,
     icons: Vec<V>,
     icons_loading: bool,
     icons_serial: u64,
@@ -51,6 +52,8 @@ impl Engine {
             forum.role_epoch += 1;
             forum.permission_epoch += 1;
             forum.general_epoch += 1;
+            forum.general_hidden = false;
+            forum.general_check = false;
             forum.icons_serial += 1;
             forum.icons_loading = false;
             forum.can_manage = false;
@@ -299,8 +302,38 @@ impl Engine {
                 forum.member_default,
                 forum.restricted_create,
             );
+        if old_access.0 != forum.can_manage {
+            forum.general_epoch += 1;
+            forum.general_hidden = false;
+            forum.general_check = forum.can_manage;
+        }
         if changed {
             self.forget_forum_manage();
+            self.check_hidden_general();
+        }
+    }
+
+    fn check_hidden_general(&mut self) {
+        let Some(forum) = &mut self.forum else { return };
+        // The first page and the current role may arrive in either order.
+        if !self.forum_online
+            || !forum.can_manage
+            || !forum.general_check
+            || forum.request == 0
+            || forum.selected != 0
+            || forum.loading
+        {
+            return;
+        }
+        forum.general_check = false;
+        if !forum.topics.contains_key(&1) {
+            // Telegram assigns ID 1 to the General topic, including when hidden.
+            forum.general_epoch += 1;
+            let epoch = forum.general_epoch;
+            self.send(
+                json!({"@type":"getForumTopic","chat_id":self.chat,"forum_topic_id":1,
+                "@extra":["forumGeneral",self.generation,epoch]}),
+            );
         }
     }
 
@@ -507,11 +540,13 @@ impl Engine {
         let requested_cursor = if refresh { (0, 0, 0) } else { forum.cursor };
         if refresh {
             forum.topics.clear();
+            forum.general_check = true;
         }
         for item in array(&value["topics"]) {
             let info = &item["info"];
             let id = n(&info["forum_topic_id"]);
             if id == 1 {
+                forum.general_check = false;
                 forum.general_hidden = info["is_hidden"] == true;
                 forum.general_epoch += 1;
             }
@@ -543,18 +578,7 @@ impl Engine {
                 self.update_forum(&update);
             }
         }
-        if refresh {
-            let Some(forum) = &mut self.forum else { return };
-            if forum.can_manage && !forum.topics.contains_key(&1) {
-                // Telegram assigns ID 1 to the General topic, including when hidden.
-                forum.general_epoch += 1;
-                let epoch = forum.general_epoch;
-                self.send(
-                    json!({"@type":"getForumTopic","chat_id":self.chat,"forum_topic_id":1,
-                    "@extra":["forumGeneral",self.generation,epoch]}),
-                );
-            }
-        }
+        self.check_hidden_general();
     }
 
     pub(super) fn open_topic(&mut self, id: i64) {
@@ -684,6 +708,7 @@ impl Engine {
         let id = n(&data["forum_topic_id"]);
         if is_info && id == 1 {
             forum.general_epoch += 1;
+            forum.general_check = false;
             forum.general_hidden = data["is_hidden"] == true;
             forum.dirty = true;
         }

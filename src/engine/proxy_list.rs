@@ -117,6 +117,9 @@ impl Engine {
             _ => return,
         };
         self.diagnostics_invalidate();
+        // disableProxy affects the currently active route, not a row ID.
+        // Never allow another action from a snapshot preceding a mutation.
+        self.proxies.rows.clear();
         self.proxies_send("change", request);
     }
 

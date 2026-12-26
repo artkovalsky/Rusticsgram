@@ -66,7 +66,7 @@ final class SignIn {
     private void confirmCancel(){
         if(!current())return;
         show(new AlertDialog.Builder(host).setTitle("Отменить вход?")
-            .setMessage("Telegram удалит локальные данные незавершённого входа в этом профиле. Можно будет ввести другой номер.")
+            .setMessage("Telegram сбросит вход в этом профиле и удалит его локальные данные. Если в тот же момент подтвердить вход на другом устройстве, новая сессия может закрыться. Можно будет ввести другой номер.")
             .setNegativeButton("Назад",null)
             .setPositiveButton("Отменить вход",(d,w)->{
                 if(current())host.cmd("cancelLogin","revision",revision,"confirmed",true);

@@ -83,6 +83,7 @@ fn step(command: Option<V>, timeout: i32) -> Vec<V> {
             };
             let ptr = unsafe { td_receive(time) };
             if ptr.is_null() {
+                engine.td_queue_drained();
                 break;
             }
             let bytes = unsafe { CStr::from_ptr(ptr) }.to_bytes();

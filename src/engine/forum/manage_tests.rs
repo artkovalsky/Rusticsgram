@@ -138,6 +138,51 @@ fn forum_manage_pinning_requires_manage_topics_right() {
 }
 
 #[test]
+fn forum_manage_hidden_general_survives_both_reconnect_orders_and_promotion() {
+    for order in ["page_first", "role_first", "promotion"] {
+        let mut e = forum_as(json!({"@type":"chatMemberStatusMember"}));
+        e.update(&json!({"@type":"updateConnectionState",
+            "state":{"@type":"connectionStateWaitingForNetwork"}}));
+        e.update(
+            &json!({"@type":"updateConnectionState","state":{"@type":"connectionStateReady"}}),
+        );
+        let extra = |kind| e.requests.iter().find(|r| ty(r) == kind).unwrap()["@extra"].clone();
+        let page = json!({"@type":"forumTopics","topics":[],"@extra":extra("getForumTopics")});
+        let role = json!({"@type":"supergroup","id":42,"is_forum":true,
+            "status":{"@type":"chatMemberStatusAdministrator","rights":{"can_manage_topics":true}},
+            "@extra":extra("getSupergroup")});
+        e.requests.clear();
+        if order == "role_first" {
+            e.update(&role);
+        }
+        e.update(&page);
+        if order == "page_first" {
+            e.update(&role);
+        } else if order == "promotion" {
+            assert!(e.requests.is_empty());
+            e.update(&json!({"@type":"updateSupergroup","supergroup":role}));
+        }
+        let lookups: Vec<_> = e
+            .requests
+            .iter()
+            .filter(|r| r["@extra"][0] == "forumGeneral")
+            .collect();
+        assert_eq!(lookups.len(), 1, "{order}");
+        let query = lookups[0].clone();
+        assert_eq!(query["forum_topic_id"], 1);
+        e.update(&json!({"@type":"forumTopic","info":{"forum_topic_id":1,
+            "chat_id":77,"is_hidden":true},"@extra":query["@extra"]}));
+        e.flush_forum();
+        assert_eq!(e.events.last().unwrap()["generalHidden"], true, "{order}");
+        manage(&mut e, "hide", json!({"id":1,"value":false}));
+        assert_eq!(
+            ty(e.requests.last().unwrap()),
+            "toggleGeneralForumTopicIsHidden"
+        );
+    }
+}
+
+#[test]
 fn forum_manage_hides_and_restores_only_the_general_topic() {
     let mut e = forum_as(json!({"@type":"chatMemberStatusAdministrator",
         "rights":{"can_manage_topics":true}}));

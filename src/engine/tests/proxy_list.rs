@@ -53,6 +53,43 @@ fn saved_proxies_are_safe_before_login_and_ping_preserves_the_active_route() {
 }
 
 #[test]
+fn saved_proxies_failed_refresh_cannot_disable_the_new_route_using_the_previous_row() {
+    for failed in [
+        json!({"@type":"error","code":500}),
+        json!({"@type":"addedProxies"}),
+    ] {
+        let mut e = Engine::new(&json!({}));
+        state(&mut e, "WaitPhoneNumber");
+        let list = menu(&mut e);
+        e.command(&action(&list, "enable", 4));
+        reply(&mut e, "enableProxy", json!({"@type":"ok"}));
+        reply(&mut e, "getProxies", failed);
+        let result = e
+            .flush()
+            .into_iter()
+            .find(|r| r["event"] == "savedProxies")
+            .unwrap();
+        assert_ne!(result["reason"], "");
+        e.command(&action(&result, "disable", 3));
+        assert!(e.requests.is_empty());
+        assert_eq!(result["items"], json!([]));
+        e.command(&json!({"cmd":"savedProxies","action":"list","token":11}));
+        reply(
+            &mut e,
+            "getProxies",
+            json!({"@type":"addedProxies","proxies":[entry(3,false),entry(4,true)]}),
+        );
+        let current = e
+            .flush()
+            .into_iter()
+            .find(|r| r["event"] == "savedProxies")
+            .unwrap();
+        e.command(&action(&current, "disable", 4));
+        assert_eq!(ty(e.requests.last().unwrap()), "disableProxy");
+    }
+}
+
+#[test]
 fn saved_proxies_validate_actions_and_confirm_removal_before_changing_a_route() {
     let mut e = active();
     let list = menu(&mut e);

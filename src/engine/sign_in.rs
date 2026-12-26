@@ -30,14 +30,37 @@ pub(super) struct SignIn {
     revision: u64,
     request: u64,
     pending: bool,
+    cancel_checked: bool,
     terms_available: bool,
     minimum_age: i64,
 }
 
 impl Engine {
+    // Called only when td_receive has returned an empty queue, not merely
+    // when the transport has reached its per-step update limit.
+    pub fn td_queue_drained(&mut self) {
+        if !std::mem::take(&mut self.sign_in.cancel_checked) || !self.sign_in.pending {
+            return;
+        }
+        if self.closed
+            || !self.foreground
+            || !matches!(
+                self.auth.as_str(),
+                "WaitOtherDeviceConfirmation" | "WaitRegistration"
+            )
+        {
+            self.sign_in.pending = false;
+            return;
+        }
+        self.sign_in.request += 1;
+        self.send(json!({"@type":"logOut","@extra":["signIn",
+            self.sign_in.revision,self.sign_in.request,"cancelLogin"]}));
+    }
+
     pub(super) fn sign_in_prompt(&mut self, a: &V) {
         self.sign_in.revision += 1;
         self.sign_in.pending = false;
+        self.sign_in.cancel_checked = false;
         self.sign_in.terms_available = false;
         self.sign_in.minimum_age = 0;
         let mut event = json!({"event":"auth","stage":self.auth,"revision":self.sign_in.revision,
@@ -127,11 +150,12 @@ impl Engine {
                     "disable_notification":c["silent"] != false})
             }
             // TDLib persists incomplete QR and registration states on close.
-            // Never apply logOut if authentication has already completed.
+            // Read the live state before resetting, then drain any concurrent
+            // authorization updates. TDLib has no atomic conditional logOut.
             ("cancelLogin", "WaitOtherDeviceConfirmation" | "WaitRegistration")
                 if c["confirmed"] == true =>
             {
-                json!({"@type":"logOut"})
+                json!({"@type":"getAuthorizationState"})
             }
             _ => return,
         };
@@ -141,7 +165,11 @@ impl Engine {
             "signIn",
             self.sign_in.revision,
             self.sign_in.request,
-            c["cmd"]
+            if cmd == "cancelLogin" {
+                "checkCancel"
+            } else {
+                cmd
+            }
         ]);
         self.send(request);
     }
@@ -154,6 +182,21 @@ impl Engine {
             return;
         }
         // On success the next authorization state completes this request.
+        if u["@extra"][3] == "checkCancel" && ty(u) != "error" {
+            if self.foreground
+                && !self.closed
+                && ty(u).strip_prefix("authorizationState") == Some(self.auth.as_str())
+                && matches!(
+                    self.auth.as_str(),
+                    "WaitOtherDeviceConfirmation" | "WaitRegistration"
+                )
+            {
+                self.sign_in.cancel_checked = true;
+            } else {
+                self.sign_in.pending = false;
+            }
+            return;
+        }
         if u["@extra"][3] == "resend" {
             self.sign_in.pending = false;
         }
@@ -166,7 +209,7 @@ impl Engine {
             self.error(match s(&u["@extra"][3]) {
                 _ if n(&u["code"]) == 429 => "Слишком много попыток. Попробуйте позже",
                 "register" => "Не удалось создать аккаунт. Проверьте имя и подключение",
-                "cancelLogin" => "Не удалось отменить вход. Повторите попытку",
+                "checkCancel" | "cancelLogin" => "Не удалось отменить вход. Повторите попытку",
                 _ => "Не удалось получить QR-код. Проверьте подключение и повторите попытку",
             });
         }

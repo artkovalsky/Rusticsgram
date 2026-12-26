@@ -187,6 +187,8 @@ public class SignInTest {
         find("Отменить вход").performClick();
         AlertDialog confirm=ShadowAlertDialog.getLatestAlertDialog();
         assertNull(host.submitted);
+        TextView warning=confirm.findViewById(android.R.id.message);
+        assertTrue(warning.getText().toString().contains("новая сессия"));
         confirm.getButton(DialogInterface.BUTTON_POSITIVE).performClick();
         ShadowLooper.idleMainLooper();
         assertEquals("cancelLogin",host.submitted.optString("cmd"));
