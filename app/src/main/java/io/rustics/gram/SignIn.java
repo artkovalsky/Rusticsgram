@@ -60,7 +60,7 @@ final class SignIn {
     }
 
     void requestQr(){
-        if(current())host.cmd("qrLogin","revision",revision,"other",host.client.otherUsers());
+        if(current())host.cmd("qrLogin","revision",revision);
     }
 
     private void confirmCancel(){

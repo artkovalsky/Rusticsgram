@@ -50,6 +50,37 @@ public class SignInTest {
 
     @After public void stop(){ controller.pause().stop().destroy(); }
 
+    @Test public void qrExcludesOtherProfilesAfterRestartAndForgetsLoggedOutUsers() throws Exception {
+        android.content.SharedPreferences prefs=host.getSharedPreferences("test-logins",0);
+        javax.crypto.SecretKey key=javax.crypto.KeyGenerator.getInstance("AES").generateKey();
+        Vault first=new Vault(host,prefs,key);
+        first.rememberIdentity(1,obj("event","me","id",456123789L));
+        first.rememberIdentity(2,obj("event","me","id",5300000000L));
+        first.rememberIdentity(1,obj("event","auth","stage","Closed"));
+        assertFalse(prefs.getAll().toString().contains("456123789"));
+        Vault second=new Vault(host,prefs,key);
+        assertEquals("[456123789,5300000000]",second.otherUsers(3).toString());
+        assertEquals("[5300000000]",second.otherUsers(1).toString());
+        second.rememberIdentity(2,obj("event","auth","stage","LoggingOut"));
+        assertEquals("[456123789]",new Vault(host,prefs,key).otherUsers(3).toString());
+        second.rememberIdentity(1,obj("event","auth","stage","WaitPhoneNumber"));
+        assertEquals(0,new Vault(host,prefs,key).otherUsers(3).length());
+    }
+
+    @Test public void qrRequiresKnownIdentityBeforeIncludingAPreExistingDatabase() throws Exception {
+        android.content.SharedPreferences prefs=host.getSharedPreferences("test-upgrade",0);
+        javax.crypto.SecretKey key=javax.crypto.KeyGenerator.getInstance("AES").generateKey();
+        Vault vault=new Vault(host,prefs,key);
+        prefs.edit().putString("db.2","existing").apply();
+        assertThrows(IllegalStateException.class,()->vault.otherUsers(3));
+        vault.rememberIdentity(2,obj("event","auth","stage","WaitPhoneNumber"));
+        assertEquals(0,vault.otherUsers(3).length());
+        vault.rememberIdentity(2,obj("event","auth","stage","Ready"));
+        assertThrows(IllegalStateException.class,()->vault.otherUsers(3));
+        vault.rememberIdentity(2,obj("event","me","id",88));
+        assertEquals("[88]",vault.otherUsers(3).toString());
+    }
+
     private static View find(View view,String match){
         if(match.equals(view.getContentDescription()))return view;
         if(view instanceof TextView && (match.contentEquals(((TextView)view).getText())

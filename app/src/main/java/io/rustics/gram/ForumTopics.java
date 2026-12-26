@@ -204,7 +204,7 @@ final class ForumTopics {
     }
 
     private void confirmAction(String action,long id,long scope,boolean value){
-        String label=action.equals("delete")?"Удалить тему и все её сообщения?"
+        String label=action.equals("delete")?"Удалить тему и все её сообщения?\n\nБез права удаления сообщений можно удалить только свою тему, если в ней не больше 11 сообщений и нет сообщений других участников."
                 :action.equals("hide")?"Скрыть и закрыть общую тему?":"Закрыть тему?";
         AlertDialog prompt=new AlertDialog.Builder(host).setMessage(label)
                 .setNegativeButton("Отмена",null)

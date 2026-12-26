@@ -46,7 +46,6 @@ final class Native {
     private JSONObject deferredSent, deferredSelection;
     private int epoch;
     private int slot;
-    private final long[] users=new long[4];
     private boolean started, switching;
 
     private Native(Context context) {
@@ -60,11 +59,6 @@ final class Native {
 
     int slot() { return slot; }
     int epoch() { return epoch; }
-    JSONArray otherUsers(){
-        JSONArray ids=new JSONArray();
-        for(int i=1;i<users.length;i++) if(i!=slot && users[i]>0)ids.put(users[i]);
-        return ids;
-    }
     boolean currentConnection(int requestedSlot,int requestedEpoch) {
         return started && !switching && slot==requestedSlot && epoch==requestedEpoch;
     }
@@ -265,7 +259,6 @@ final class Native {
                 idleLater(15000);
             }
             if("WaitPhoneNumber".equals(e.optString("stage")) || "LoggingOut".equals(e.optString("stage"))){
-                users[slot]=0;
                 AutoDownload.clear(app,slot);
                 Delivery.stop(app);
                 Calls.clearIncoming(app);
@@ -274,7 +267,6 @@ final class Native {
         }
         if (type.equals("me")) {
             profile=e;
-            users[slot]=e.optLong("id");
         }
         if (type.equals("connection")) {
             connection=e;
@@ -319,6 +311,7 @@ final class Native {
     private void run() {
         boolean active = false, coldStart = true;
         int generation = 0, account = 0;
+        Vault vault = null;
         for (;;) {
             try {
                 JSONObject input = active ? queue.poll() : queue.take();
@@ -331,7 +324,8 @@ final class Native {
                     }
                     account=input.getInt("slot");
                     boolean background=input.optBoolean("background");
-                    input = new Vault(app, prefs).account(account);
+                    vault = new Vault(app, prefs);
+                    input = vault.account(account);
                     input.put("background",background);
                     input.put("alerts",alertsEnabled());
                     input.put("pending",UploadFile.recover(app,account,coldStart));
@@ -356,12 +350,25 @@ final class Native {
                     }
                 }
                 if (!active) continue;
+                if(input!=null && "qrLogin".equals(input.optString("cmd"))){
+                    try{input.put("other",vault.otherUsers(account));}
+                    catch(Exception unavailable){
+                        final int current=generation;
+                        main.post(()->deliver(obj("event","error","text",
+                                "Для входа по QR-коду сначала откройте остальные профили и дождитесь их загрузки. Также можно войти по номеру."),current));
+                        continue;
+                    }
+                }
                 String response = step(input == null ? null : input.toString(), input == null ? 30000 : 0);
                 if (response == null) continue;
                 JSONArray events = new JSONArray(response);
                 final int current = generation;
                 for (int i = 0; i < events.length(); i++) {
                     JSONObject e = events.getJSONObject(i);
+                    if("me".equals(e.optString("event")) || "auth".equals(e.optString("event"))){
+                        try{vault.rememberIdentity(account,e);}
+                        catch(Exception unavailable){prefs.edit().remove("qr.user."+account).apply();}
+                    }
                     if ("auth".equals(e.optString("event")) && "Closed".equals(e.optString("stage"))) active = false;
                     if ("cleanup".equals(e.optString("event"))) UploadFile.cleanup(app,new File(e.optString("path")));
                     else if ("retryUpload".equals(e.optString("event"))) returnUpload(e,current,account);

@@ -198,6 +198,9 @@ public class ForumTopicsTest {
         choose("Удалить тему");
         AlertDialog confirm=dialog();
         assertTrue(confirm.isShowing());
+        TextView warning=confirm.findViewById(android.R.id.message);
+        assertTrue(warning.getText().toString().contains("11 сообщений"));
+        assertTrue(warning.getText().toString().contains("других участников"));
         assertEquals(0,host.sent);
         show(false,false,new JSONArray().put(obj("id",12,"title","Тема","canDelete",false)));
         assertFalse(confirm.isShowing());
