@@ -77,6 +77,13 @@ final class ReactionFrames {
             int height=Integer.parseInt(video.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT));
             long duration=Long.parseLong(video.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION));
             if(width<=0 || height<=0 || width>512 || height>512 || duration<=0 || duration>30000)return null;
+            if(animate){
+                // Some Android WebM extractors seek back to the same keyframe for
+                // every timestamp. Read interframes in order before trying seeks.
+                Bitmap[] decoded=WebmFrames.read(file,alpha,duration,count(duration),SIDE,cancelled);
+                if(cancelled.get())return null;
+                if(decoded!=null)return new ReactionFrames(decoded,duration);
+            }
             if(alpha!=null){
                 if(cancelled.get())return null;
                 mask=new MediaMetadataRetriever();
