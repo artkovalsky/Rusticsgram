@@ -1,0 +1,44 @@
+name: Verify x86 TDLib
+on:
+  workflow_dispatch:
+  push:
+    branches: [verify/tdlib-x86]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: |
+          df -h "$RUNNER_TEMP"
+          free -h
+          test "$(df --output=avail -k "$RUNNER_TEMP" | tail -1)" -gt 8500000
+          sudo apt-get -qq update
+          sudo apt-get install -y --no-install-recommends gperf
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865"
+      - name: Cross-compile the pinned sources for Android x86
+        run: |
+          PYTHONPATH=tools python3 -B - <<'PY'
+          import os
+          from pathlib import Path
+          import build_tdlib as td
+          root = Path(os.environ["RUNNER_TEMP"]) / "work"
+          root.mkdir()
+          so, sha = td.build(root, td.sources(root / "archives"), Path(os.environ["ANDROID_HOME"]) / "ndk" / td.NDK, "x86", 3)
+          print("x86 libtdjson.so SHA256", sha)
+          so.replace(Path("libtdjson.so"))
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tdjson-x86-${{ matrix.copy }}
+          path: libtdjson.so
+          retention-days: 7
+          if-no-files-found: error
