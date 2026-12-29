@@ -53,7 +53,7 @@ final class MotionSettings {
         app=null;
     }
 
-    private static boolean disabled(Context context){
+    static boolean disabled(Context context){
         PowerManager manager=context.getSystemService(PowerManager.class);
         return ResourcePolicy.lightweight() || (manager!=null && manager.isPowerSaveMode()) || AppSettings.reduceMotion(context)
                 || Settings.Global.getFloat(context.getContentResolver(),

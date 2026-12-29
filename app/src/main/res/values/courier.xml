@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="courier_title">Аниме-заставка</string>
+    <string name="courier_summary">Посмотреть и выбрать заставку при запуске</string>
+    <string name="courier_description">Почтальонка подмигивает и открывает письмо. Она заменит Расти при запуске на этом устройстве, если блокировка приложения выключена.</string>
+    <string name="courier_replay">Повторить анимацию</string>
+    <string name="courier_restore">Вернуть Расти</string>
+</resources>

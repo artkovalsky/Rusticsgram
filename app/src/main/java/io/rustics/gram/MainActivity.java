@@ -145,7 +145,7 @@ public class MainActivity extends Activity implements Native.Listener {
                 android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,this::back);
         incomingShares=new IncomingShares(this,source->source.prepare(getApplicationContext()));
         deviceLock=new DeviceLock(this,ui,root,this::resumeContent,this::hideContent);
-        loading();
+        loading(state==null && !deviceLock.locked() && AppSettings.preferences(this).getBoolean(CourierView.SETTING,false));
         if(state==null)acceptIntent(getIntent());
     }
     @Override protected void onNewIntent(Intent intent){
@@ -517,13 +517,18 @@ public class MainActivity extends Activity implements Native.Listener {
         root.addView(page,FILL,FILL);
         refreshPlayer();
     }
-    private void loading(){
+    private void loading(){loading(false);}
+
+    private void loading(boolean courier){
         reset("loading",true);
         page.setGravity(Gravity.CENTER);
-        ImageView mascot=new ImageView(this);
-        mascot.setImageResource(R.drawable.mascot);
-        mascot.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        page.addView(mascot,ui.dp(80),ui.dp(80));
+        if(courier)page.addView(new CourierView(this),WRAP,WRAP);
+        else{
+            ImageView mascot=new ImageView(this);
+            mascot.setImageResource(R.drawable.mascot);
+            mascot.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            page.addView(mascot,ui.dp(80),ui.dp(80));
+        }
         ui.gap(page,16);
         page.addView(new ProgressBar(this),ui.dp(34),ui.dp(34));
         ui.gap(page,16);

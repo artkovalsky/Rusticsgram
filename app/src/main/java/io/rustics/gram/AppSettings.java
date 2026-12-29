@@ -236,8 +236,29 @@ final class AppSettings {
         link(content,"Kalarono",Texts.get(R.string.ui_developer_search_sending_and_media),"https://github.com/Kalarono");
         section(content,Texts.get(R.string.ui_source_code));
         link(content,Texts.get(R.string.ui_rusticsgram_on_github),Texts.get(R.string.ui_code_and_bug_discussions),"https://github.com/artkovalsky/Rusticsgram");
+        addRow(ui,content,Texts.get(R.string.courier_title),Texts.get(R.string.courier_summary),ui.ink,this::courier);
         Dialogs.alert(host).setTitle(Texts.get(R.string.ui_about)).setView(scroll)
                 .setPositiveButton(Texts.get(R.string.ui_close),null).show();
+    }
+
+    private void courier(){
+        boolean enabled=prefs.getBoolean(CourierView.SETTING,false);
+        ScrollView scroll=new ScrollView(host);
+        LinearLayout content=ui.col();
+        content.setGravity(android.view.Gravity.CENTER_HORIZONTAL);
+        ui.pad(content,20,8);
+        scroll.addView(content,FILL,WRAP);
+        CourierView art=new CourierView(host);
+        content.addView(art,WRAP,WRAP);
+        ui.gap(content,8);
+        content.addView(ui.text(Texts.get(R.string.courier_description),15,ui.ink,false),FILL,WRAP);
+        if(!MotionSettings.disabled(host))
+            content.addView(ui.button(Texts.get(R.string.courier_replay),false,art::replay),FILL,WRAP);
+        AlertDialog choice=Dialogs.alert(host).setTitle(Texts.get(R.string.courier_title)).setView(scroll)
+                .setPositiveButton(Texts.get(enabled?R.string.courier_restore:R.string.ui_enable),
+                        (d,w)->prefs.edit().putBoolean(CourierView.SETTING,!enabled).apply())
+                .setNegativeButton(Texts.get(R.string.ui_cancel),null).show();
+        ui.fitActions(choice);
     }
 
     private void link(LinearLayout container,String name,String description,String url){

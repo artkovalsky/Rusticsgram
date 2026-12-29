@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="courier_title">Anime splash screen</string>
+    <string name="courier_summary">Preview and choose a startup illustration</string>
+    <string name="courier_description">The courier winks and opens a letter. She replaces Rusty at startup on this device when the app lock is off.</string>
+    <string name="courier_replay">Replay animation</string>
+    <string name="courier_restore">Restore Rusty</string>
+</resources>
