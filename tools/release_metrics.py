@@ -1,4 +1,4 @@
-"""Compare the Android benchmark fixture on one disposable CI emulator."""
+"""Compare offline profiles in CI or summarize three saved Android benchmark runs."""
 import argparse
 import json
 import os
@@ -135,24 +135,71 @@ def background(process):
             "idle_seconds": round(seconds, 3)}
 
 
-def fields(log, prefix):
-    line = next((line for line in log.splitlines() if line.startswith(prefix + " ")), None)
-    if not line:
-        raise ValueError(f"Missing benchmark line {prefix!r}")
-    return dict(re.findall(r"(\w+)=([^\s]+)", line))
+def cold_start(launch):
+    def values(label):
+        return [s.partition(":")[2].strip() for s in launch.splitlines() if s.startswith(label + ":")]
+
+    elapsed = values("TotalTime")
+    if (values("Status") != ["ok"] or len(elapsed) != 1 or not elapsed[0].isdecimal()
+            or int(elapsed[0]) <= 0 or values("Activity") not in ([], [ACTIVITY])
+            or values("LaunchState") not in ([], ["COLD"])):
+        raise ValueError("Expected one successful cold start of BenchmarkActivity")
+    return int(elapsed[0])
 
 
-def metrics(launch, log, abi, page):
-    elapsed = re.search(r"^TotalTime:\s*(\d+)", launch, re.M)
-    if not elapsed or "Status: ok" not in launch or int(elapsed[1]) <= 0:
-        raise ValueError(f"Invalid cold start: {launch}")
-    end = fields(log, "end")
-    is64 = abi in ("arm64-v8a", "x86_64")
-    if int(end["pageBytes"]) != page or end["process64"] != str(is64).lower():
-        raise ValueError("Unexpected process bitness or page size")
-    result = {"total_ms": int(elapsed[1]), "pss_kib": int(end["pssKiB"]), "sdk": int(end["sdk"])}
+def counters(start, end):
+    def read(row, key):
+        value = row.get(key)
+        if value in (None, "n/a", "-1"):
+            return None
+        n = int(value)
+        if key == "batteryTenthsC":
+            return n / 10
+        return n if n >= 0 else None
+
+    def delta(key):
+        before, after = read(start, key), read(end, key)
+        if before is None or after is None:
+            return None
+        if key == "chargeUAh":  # Device-wide, may increase while plugged in.
+            return after - before if before and after else None
+        return after - before if after >= before else None
+
+    return {"received": delta("rxBytes"), "sent": delta("txBytes"),
+            "temp_start": read(start, "batteryTenthsC"), "temp_end": read(end, "batteryTenthsC"),
+            "charge_delta": delta("chargeUAh")}
+
+
+def metrics(launch, log, abi, page, flavor="lite", *, persisted=True, device=False):
+    elapsed = cold_start(launch)
+    phases = ["start", "TDLib"]
+    if flavor == "calls":
+        phases.append("NTgCalls")
+    phases += ["chats512", "messages96", "end", "DONE"]
+    markers = set(phases) | {"NTgCalls", "JNI"}
+    rows = [s for s in log.splitlines() if s.partition(" ")[0] in markers]
+    if [s.partition(" ")[0] for s in rows] != phases or rows[-1] != "DONE":
+        raise ValueError(f"Expected one complete {flavor} run in order: {', '.join(phases)}")
+    data = {phase: dict(re.findall(r"(\w+)=(\S+)", row)) for phase, row in zip(phases, rows)}
+    # BenchmarkActivity can still scroll and print DONE when native setup failed.
+    required = {"waitPhone": "true", "isolated": "true", "reuse": "true", "closed": "true",
+                "persisted": str(persisted).lower()}
+    for key, value in required.items():
+        if data["TDLib"].get(key) != value:
+            raise ValueError(f"Expected TDLib {key}={value}")
+    if flavor == "calls" and data["NTgCalls"].get("protocol") != "true":
+        raise ValueError("NTgCalls protocol unavailable")
+    start, end = data["start"], data["end"]
+    is64 = str(abi in ("arm64-v8a", "x86_64")).lower()
+    if (start.get("sdk") != end.get("sdk") or int(end.get("sdk", 0)) < 24
+            or any(s.get("pageBytes") != str(page) or s.get("process64") != is64
+                   or int(s.get("pssKiB", 0)) <= 0 for s in (start, end))):
+        raise ValueError("Incompatible Android version, process, page size or memory reading")
+    result = {"total_ms": elapsed, "pss_kib": int(end["pssKiB"]), "sdk": int(end["sdk"])}
+    if device:
+        result.update(counters(start, end))
     for screen in ("chats512", "messages96"):
-        stats = fields(log, screen)
+        stats = data[screen]
         if (int(stats["frames"]) <= 0 or int(stats["p95Us"]) <= 0 or stats["start"] == stats["end"]
                 or int(stats["missedSamples"]) < 0 or not 0 < float(stats["sampledFps"]) < 1000):
             raise ValueError(f"No measurable scrolling in {screen}")
@@ -177,7 +224,7 @@ def sample(args):
             time.sleep(1)
         else:
             raise RuntimeError("Incomplete offline scroll measurement: " + log[-1200:])
-        current = metrics(launch, log, args.abi, args.page)
+        current = metrics(launch, log, args.abi, args.page, args.flavor, persisted=run != 0)
         if run:  # The first start initializes TDLib and the profile on disk.
             current.update(background(process))
             samples.append(current)
@@ -220,7 +267,7 @@ def comparison(key, before, after, absolute, relative):
 def aggregate(samples):
     # FrameMetrics can lose reports even for frames Android rendered. Reject
     # that screen's incomplete sample without discarding CPU, PSS or startup.
-    result = {k: median(s[k] for s in samples) for k in ("total_ms", "pss_kib", "idle_ticks")}
+    result = {k: median(s[k] for s in samples) for k in ("total_ms", "pss_kib")}
     for screen in ("chats512", "messages96"):
         complete = [s for s in samples if s[screen + "_missed"] == 0]
         result[screen + "_count"] = len(complete)
@@ -228,6 +275,40 @@ def aggregate(samples):
             key = screen + suffix
             result[key] = median(s[key] for s in complete) if len(complete) >= 2 else None
     return result
+
+
+def capture(args):
+    """Parse only the saved am start and PID-filtered raw RusticsBench output."""
+    samples = []
+    for i in range(1, SAMPLES + 1):
+        name = f"{args.flavor}-{i}.txt"
+        text = (args.directory / name).read_text(encoding="utf-8-sig")
+        try:
+            samples.append(metrics(text, text, args.abi, args.page, args.flavor, device=True))
+        except (KeyError, ValueError):
+            raise ValueError(f"Invalid offline benchmark in {name}") from None
+    if len({s["sdk"] for s in samples}) != 1:
+        raise ValueError("Different Android versions")
+    summary = aggregate(samples)
+    print(f"## {args.flavor.title()} · API {samples[0]['sdk']} · {args.page} байт\n")
+    print(f"ABI {args.abi} указан вручную. По журналу проверяется разрядность процесса.\n")
+    print("| Метрика | 1 | 2 | 3 | Медиана |")
+    print("| --- | ---: | ---: | ---: | ---: |")
+    rows = [(key, label) for key, label, *_ in METRICS if key in summary]
+    rows += [("chats512_missed", "Список чатов, пропуски"), ("messages96_missed", "Переписка, пропуски"),
+             ("received", "Входящий трафик UID, байт"), ("sent", "Исходящий трафик UID, байт"),
+             ("temp_start", "Температура в начале, °C"), ("temp_end", "Температура в конце, °C"),
+             ("charge_delta", "Изменение заряда устройства, мкА·ч")]
+    for key, label in rows:
+        series = [s[key] for s in samples]
+        if key not in summary:
+            summary[key] = median(series) if None not in series else None
+        values = " | ".join(number(v) for v in series)
+        print(f"| {label} | {values} | {number(summary[key])} |")
+    print("\nДля медиан FPS и P95 нужны хотя бы два замера экрана без пропусков. "
+          "Для остальных медиан нужны все три показания. "
+          "Счётчики байтов относятся к UID тестового пакета без сети. "
+          "Температура и изменение заряда за время теста относятся ко всему устройству.")
 
 
 def report(args):
@@ -241,6 +322,7 @@ def report(args):
         lines += ["В обоих прогонах использованы одни и те же тестовые APK. "
                   "Изменения времени и памяти показывают разброс замеров.", ""]
     sdks = set()
+    warnings = []
     for flavor in VARIANTS:
         values = []
         for side in ("baseline", "candidate"):
@@ -251,6 +333,7 @@ def report(args):
                 raise ValueError(f"Incompatible measurements in {path}")
             sdks.update(s["sdk"] for s in samples)
             summary = aggregate(samples)
+            summary["idle_ticks"] = median(s["idle_ticks"] for s in samples)
             summary["benchmark_bytes"] = record["benchmark_bytes"]
             asset = f"app-{flavor}-{args.abi}-release.apk"
             summary["signed_bytes"] = sources[side]["sizes"].get(asset)
@@ -265,12 +348,14 @@ def report(args):
                 flag, warning = "разброс", False
             lines.append(f"| {label} | {number(before)} | {number(after)} | {delta} | {flag} |")
             if warning:
-                print(f"::warning::{args.abi} {flavor} {label} {number(before)} → {number(after)} ({delta})")
+                warnings.append(f"::warning::{args.abi} {flavor} {label} {number(before)} → {number(after)} ({delta})")
         for screen, title in (("chats512", "Список чатов"), ("messages96", "Переписка")):
             lines.append(f"| {title}, полных замеров | {values[0][screen + '_count']} "
                          f"| {values[1][screen + '_count']} | — | — |")
     if len(sdks) != 1:
         raise ValueError("Different Android versions")
+    for warning in warnings:
+        print(warning)
     lines += ["", f"API {sdks.pop()}, страница {args.page} байт. Медианы {SAMPLES} запусков после прогрева.",
               "Для каждой пары использован один эмулятор и профиль без сети. Фоновая нагрузка измерена после Home.",
               "⚠ означает повод повторить замер. Размеры релизных APK приведены по данным GitHub Releases.",
@@ -291,17 +376,21 @@ def main():
     tasks.add_parser("reference")
     measure = tasks.add_parser("sample")
     summary = tasks.add_parser("report")
-    for command in (measure, summary):
+    saved = tasks.add_parser("capture", help="read <flavor>-1.txt through <flavor>-3.txt without adb")
+    for command in (measure, summary, saved):
         command.add_argument("abi", choices=ABI)
         command.add_argument("page", type=int, choices=(4096, 16384))
     measure.add_argument("side", choices=("baseline", "candidate"))
     measure.add_argument("flavor", choices=VARIANTS)
     measure.add_argument("apk", type=Path)
+    saved.add_argument("flavor", choices=VARIANTS)
     args = parser.parse_args()
     if args.action == "reference":
         reference(args.directory)
     elif args.action == "sample":
         sample(args)
+    elif args.action == "capture":
+        capture(args)
     else:
         report(args)
 
