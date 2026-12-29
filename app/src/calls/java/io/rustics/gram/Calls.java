@@ -205,6 +205,13 @@ public final class Calls implements CallAudio.Listener {
     public void foreground(Activity host,boolean visible){
         if(host!=activity)return;
         resumed=visible;
+        // Returning from Settings need not trigger an audio focus change.
+        // An unanswered offer has no audio session and can still ask for permission.
+        if(visible && live && audio!=null && !microphoneGranted()){
+            stop();
+            sink.error(Texts.get(R.string.ui_microphone_permission_not_granted));
+            return;
+        }
         if(group!=null)group.foreground(host,visible);
         if(picture!=null)refresh();
     }
@@ -256,9 +263,12 @@ public final class Calls implements CallAudio.Listener {
         });
     }
 
+    private boolean microphoneGranted(){
+        return app.checkSelfPermission(Manifest.permission.RECORD_AUDIO)==PackageManager.PERMISSION_GRANTED;
+    }
+
     private void startAudio(){
-        if(app.checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED)
-            throw new SecurityException();
+        if(!microphoneGranted())throw new SecurityException();
         audio=new CallAudio(app,this);
         if(!audio.start())throw new IllegalStateException("Audio focus unavailable");
         CallService.start(this,app);
@@ -296,7 +306,7 @@ public final class Calls implements CallAudio.Listener {
                 .setMessage(Texts.get(videoCall?R.string.video_call_accept:R.string.ui_accept_voice_call))
                 .setPositiveButton(Texts.get(R.string.ui_accept),(d,w)->{
                     if(d!=dialog || !visible() || !live || !incoming || accepted)return;
-                    if(app.checkSelfPermission(Manifest.permission.RECORD_AUDIO)==PackageManager.PERMISSION_GRANTED)
+                    if(microphoneGranted())
                         answer(true);
                     else{
                         permissionCode=MainActivity.mediaPermissionCode();
@@ -423,8 +433,7 @@ public final class Calls implements CallAudio.Listener {
     @Override public void focus(boolean available){
         if(!live)return;
         try{
-            if(available && app.checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED)
-                throw new SecurityException();
+            if(available && !microphoneGranted())throw new SecurityException();
             if(!available && picture!=null)picture.update(status(),false,false);
             if(!live)return;
             if(started)media.audio(available);
@@ -443,8 +452,7 @@ public final class Calls implements CallAudio.Listener {
     private void connect(JSONObject state) throws Exception {
         if(!audio.available()){waitingForAudio=state;return;}
         waitingForAudio=null;
-        if(app.checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED)
-            throw new SecurityException();
+        if(!microphoneGranted())throw new SecurityException();
         media.start(state,!incoming,videoCall && resumed && visible());
         started=true;
         for(byte[] signal:signals)media.signal(signal);
